@@ -1,0 +1,734 @@
+"""Bewerkscherm: links negatief (met uitsnede + pipet), rechts positief."""
+from __future__ import annotations
+
+import os
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, fields, replace
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QCheckBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+    QProgressDialog, QPushButton, QSlider, QSplitter, QVBoxLayout, QWidget,
+)
+
+import numpy as np
+
+from .. import processing as proc
+from ..imageio import full_size, load_full, load_working
+from .canvas import ImageCanvas
+from .export_dialog import ExportDialog, ExportThread
+from .workers import TaskRunner
+
+CACHE_SIZE = 6
+UNDO_LIMIT = 100
+MERGE_SECONDS = 1.0  # snelle opeenvolgende wijzigingen van hetzelfde soort = één stap
+
+
+@dataclass
+class Photo:
+    path: str
+    settings: proc.EditSettings
+
+
+def _panel(title: str, canvas: QWidget) -> QWidget:
+    w = QWidget()
+    lay = QVBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(4)
+    lbl = QLabel(title)
+    lbl.setStyleSheet("color: #bbb; font-weight: 600; padding-left: 4px;")
+    lay.addWidget(lbl)
+    lay.addWidget(canvas, 1)
+    return w
+
+
+def _load_working_and_size(path: str):
+    return load_working(path), full_size(path)
+
+
+def _render_detail(which: str, full_rot: np.ndarray, region, s: proc.EditSettings,
+                   pp: proc.PositiveParams, show_wb: bool, ref: np.ndarray):
+    """Rendert een stuk van het beeld op volle resolutie (voor inzoomen tot 100%+).
+
+    region is genormaliseerd t.o.v. wat het canvas toont: het hele negatief, of de
+    uitsnede bij het positief. Geeft (uint8 beeld, exact gerenderd gebied) terug.
+    """
+    H, W = full_rot.shape[:2]
+    if which == "neg":
+        ox, oy, cw, ch = 0, 0, W, H
+    else:
+        cx0, cy0, cx1, cy1 = proc.crop_pixels(full_rot.shape, s.crop)
+        ox, oy, cw, ch = cx0, cy0, cx1 - cx0, cy1 - cy0
+    x0, x1 = int(region[0] * cw), max(int(np.ceil(region[2] * cw)), int(region[0] * cw) + 1)
+    y0, y1 = int(region[1] * ch), max(int(np.ceil(region[3] * ch)), int(region[1] * ch) + 1)
+    if which == "neg":
+        sub = np.ascontiguousarray(full_rot[oy + y0:oy + y1, ox + x0:ox + x1])
+        out = proc.render_negative(sub, s.film_base if show_wb else None, ref=ref)
+    else:
+        out = proc.render_positive_region(full_rot, ox + x0, oy + y0, ox + x1, oy + y1,
+                                          s.film_base, pp, s, fast=True)
+    return out, (x0 / cw, y0 / ch, x1 / cw, y1 / ch)
+
+
+class LabeledSlider(QWidget):
+    """Slider met naam en waarde; waarde = int / scale."""
+
+    def __init__(self, name, lo, hi, scale, fmt, on_change, default: float = 0.0):
+        super().__init__()
+        self.scale, self.fmt = scale, fmt
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(lo, hi)
+        self.value_lbl = QLabel()
+        self.value_lbl.setMinimumWidth(48)
+        self.value_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.addWidget(QLabel(name), 0, 0)
+        grid.addWidget(self.value_lbl, 0, 1)
+        grid.addWidget(self.slider, 1, 0, 1, 2)
+        self.slider.valueChanged.connect(lambda v: (self._show(v), on_change(v / scale)))
+        self.slider.mouseDoubleClickEvent = lambda _e: self.slider.setValue(round(default * scale))
+        self._show(0)
+
+    def _show(self, v):
+        self.value_lbl.setText(self.fmt.format(v / self.scale))
+
+    def set_value(self, value: float):
+        self.slider.blockSignals(True)
+        self.slider.setValue(round(value * self.scale))
+        self.slider.blockSignals(False)
+        self._show(self.slider.value())
+
+
+class EditorView(QWidget):
+    backRequested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.photos: list[Photo] = []
+        self.index = 0
+        self._cache: OrderedDict[str, object] = OrderedDict()
+        self._pending: set[str] = set()
+        self._errors: dict[str, str] = {}
+        self._loader = TaskRunner(max_threads=2, parent=self)
+        self._loader.finished.connect(self._on_loaded)
+        self._loader.failed.connect(self._on_load_failed)
+        self._full_sizes: dict[str, tuple[int, int]] = {}
+
+        # Volle resolutie van alleen de huidige foto (voor 1:1 inzoomen), op aanvraag geladen
+        self._full = None              # (pad, lineair beeld) of None
+        self._full_loading = None      # pad dat nu geladen wordt
+        self._full_loader = TaskRunner(max_threads=1, parent=self)
+        self._full_loader.finished.connect(self._on_full_loaded)
+        self._full_loader.failed.connect(self._on_full_failed)
+        self._detail_runner = TaskRunner(max_threads=2, parent=self)
+        self._detail_runner.finished.connect(self._on_detail_done)
+        self._pp = None
+
+        self._rot_img = None
+        self._pos_idx = None
+        self._pos_stops = 7.0
+
+        # Ongedaan maken: per foto een stapel momentopnames van EditSettings
+        self._undo: dict[str, list[proc.EditSettings]] = {}
+        self._redo: dict[str, list[proc.EditSettings]] = {}
+        self._last_change = (None, None, 0.0)  # (pad, soort, tijd) om stappen samen te voegen
+        self._drag_snapshot = None
+
+        self._pos_timer = QTimer(self)
+        self._pos_timer.setSingleShot(True)
+        self._pos_timer.setInterval(25)
+        self._pos_timer.timeout.connect(self._recompute_positive)
+        # Kleurruis: eerst direct de zichtbare 100%-uitsnede; het (op 100% onzichtbare)
+        # werkbeeld pas na het loslaten van de schuif herberekenen.
+        self._chroma_timer = QTimer(self)
+        self._chroma_timer.setSingleShot(True)
+        self._chroma_timer.setInterval(300)
+        self._chroma_timer.timeout.connect(self._recompute_positive)
+
+        self._build_ui()
+
+    # ================================================================== UI
+    def _build_ui(self):
+        # --- bovenbalk
+        back_btn = QPushButton("←  Import")
+        back_btn.clicked.connect(self._go_back)
+        self.prev_btn = QPushButton("◀  Vorige")
+        self.next_btn = QPushButton("Volgende  ▶")
+        self.prev_btn.clicked.connect(lambda: self.show_index(self.index - 1))
+        self.next_btn.clicked.connect(lambda: self.show_index(self.index + 1))
+        self.title_lbl = QLabel()
+        self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_lbl.setStyleSheet("font-weight: 600;")
+        self.title_lbl.setMinimumWidth(260)
+        self.undo_btn = QPushButton("↶  Ongedaan maken")
+        self.redo_btn = QPushButton("↷  Opnieuw")
+        self.undo_btn.setToolTip("Ctrl+Z")
+        self.redo_btn.setToolTip("Ctrl+Y / Ctrl+Shift+Z")
+        self.undo_btn.clicked.connect(self.undo)
+        self.redo_btn.clicked.connect(self.redo)
+        top = QHBoxLayout()
+        top.addWidget(back_btn)
+        top.addWidget(self.undo_btn)
+        top.addWidget(self.redo_btn)
+        top.addStretch()
+        top.addWidget(self.prev_btn)
+        top.addWidget(self.title_lbl)
+        top.addWidget(self.next_btn)
+        top.addStretch()
+        self.export_btn = QPushButton("Exporteren…")
+        self.export_btn.setToolTip("Ctrl+E")
+        self.export_btn.setStyleSheet("font-weight: 600; padding: 4px 14px;")
+        self.export_btn.clicked.connect(self._export)
+        top.addWidget(self.export_btn)
+
+        # --- beelden
+        self.neg_canvas = ImageCanvas("Laden…")
+        self.pos_canvas = ImageCanvas("")
+        self.neg_canvas.set_crop_editable(True)
+        self.neg_canvas.pickRequested.connect(self._on_pick)
+        self.neg_canvas.cropChanging.connect(self._on_crop_changing)
+        self.neg_canvas.cropEdited.connect(self._on_crop_edited)
+        self.neg_canvas.cropDragStarted.connect(self._on_crop_drag_started)
+        self.neg_canvas.detailRequested.connect(lambda seq, r: self._on_detail_requested("neg", seq, r))
+        self.pos_canvas.detailRequested.connect(lambda seq, r: self._on_detail_requested("pos", seq, r))
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(_panel("Negatief", self.neg_canvas))
+        splitter.addWidget(_panel("Positief", self.pos_canvas))
+        splitter.setChildrenCollapsible(False)
+
+        # --- zijpaneel
+        side = QVBoxLayout()
+        side.setSpacing(10)
+
+        g = QGroupBox("Filmbasis / witbalans")
+        gl = QVBoxLayout(g)
+        self.pick_btn = QPushButton("Pipet: klik op de filmbasis")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.toggled.connect(self._on_pick_toggled)
+        self.swatch = QFrame()
+        self.swatch.setFixedSize(42, 26)
+        self.swatch.setFrameShape(QFrame.Shape.Box)
+        self.base_lbl = QLabel()
+        self.base_lbl.setWordWrap(True)
+        row = QHBoxLayout()
+        row.addWidget(self.swatch)
+        row.addWidget(self.base_lbl, 1)
+        auto_base_btn = QPushButton("Automatisch schatten")
+        auto_base_btn.clicked.connect(self._auto_base)
+        apply_all_btn = QPushButton("Toepassen op alle foto's")
+        apply_all_btn.setToolTip("Zelfde filmrol? Gebruik deze filmbasis voor alle geïmporteerde foto's.")
+        apply_all_btn.clicked.connect(self._apply_base_all)
+        self.show_wb_chk = QCheckBox("Witbalans tonen op negatief")
+        self.show_wb_chk.setChecked(True)
+        self.show_wb_chk.toggled.connect(lambda _: self._refresh_negative())
+        for wdg in (self.pick_btn,):
+            gl.addWidget(wdg)
+        gl.addLayout(row)
+        gl.addWidget(auto_base_btn)
+        gl.addWidget(apply_all_btn)
+        gl.addWidget(self.show_wb_chk)
+        side.addWidget(g)
+
+        g = QGroupBox("Uitsnede")
+        gl = QGridLayout(g)
+        autocrop_btn = QPushButton("Auto crop")
+        autocrop_btn.clicked.connect(self._auto_crop)
+        full_btn = QPushButton("Hele beeld")
+        full_btn.clicked.connect(lambda: self._set_crop(proc.FULL_CROP))
+        rotl_btn = QPushButton("⟲  90°")
+        rotr_btn = QPushButton("⟳  90°")
+        rotl_btn.clicked.connect(lambda: self._rotate(1))
+        rotr_btn.clicked.connect(lambda: self._rotate(-1))
+        rot_all_btn = QPushButton("Alle foto's 180° draaien")
+        rot_all_btn.clicked.connect(self._rotate_all_180)
+        hint = QLabel("Sleep de randen of hoeken van het kader in het negatief om bij te stellen. "
+                      "Scrollen = zoomen, dubbelklik = 100% / passend, slepen = verschuiven.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9a9a9a;")
+        gl.addWidget(autocrop_btn, 0, 0)
+        gl.addWidget(full_btn, 0, 1)
+        gl.addWidget(rotl_btn, 1, 0)
+        gl.addWidget(rotr_btn, 1, 1)
+        gl.addWidget(rot_all_btn, 2, 0, 1, 2)
+        gl.addWidget(hint, 3, 0, 1, 2)
+        side.addWidget(g)
+
+        g = QGroupBox("Positief")
+        gl = QVBoxLayout(g)
+        self.auto_bal_chk = QCheckBox("Automatische kleurbalans")
+        self.auto_bal_chk.setToolTip("Bepaalt het witpunt per kleurkanaal (compenseert de kleurlagen van de film).")
+        self.auto_bal_chk.toggled.connect(self._on_auto_balance)
+        self.exposure_sl = LabeledSlider("Belichting", -300, 300, 100, "{:+.2f}", self._on_exposure)
+        self.contrast_sl = LabeledSlider("Contrast", -100, 100, 100, "{:+.2f}", self._on_contrast)
+        self.saturation_sl = LabeledSlider("Verzadiging", -100, 100, 100, "{:+.2f}",
+                                           self._on_saturation)
+        self.chroma_sl = LabeledSlider("Kleurruis verminderen", 0, 100, 100, "{:.2f}",
+                                       self._on_chroma_nr, default=proc.EditSettings.chroma_nr)
+        self.chroma_sl.setToolTip("Haalt gekleurde sensorruis weg; de filmkorrel (helderheid) "
+                                  "blijft. Beoordelen op 100% (dubbelklik in het beeld).")
+        reset_btn = QPushButton("Reset")
+        reset_btn.clicked.connect(self._reset_tone)
+        gl.addWidget(self.auto_bal_chk)
+        gl.addWidget(self.exposure_sl)
+        gl.addWidget(self.contrast_sl)
+        gl.addWidget(self.saturation_sl)
+        gl.addWidget(self.chroma_sl)
+        gl.addWidget(reset_btn)
+        side.addWidget(g)
+
+        self.status_lbl = QLabel()
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("color: #9a9a9a;")
+        side.addWidget(self.status_lbl)
+        side.addStretch()
+
+        side_w = QWidget()
+        side_w.setLayout(side)
+        side_w.setFixedWidth(270)
+
+        body = QHBoxLayout()
+        body.addWidget(splitter, 1)
+        body.addWidget(side_w)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.addLayout(top)
+        lay.addLayout(body, 1)
+
+        QShortcut(QKeySequence(Qt.Key.Key_PageDown), self, lambda: self.show_index(self.index + 1))
+        QShortcut(QKeySequence(Qt.Key.Key_PageUp), self, lambda: self.show_index(self.index - 1))
+        QShortcut(QKeySequence("P"), self, self.pick_btn.toggle)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, lambda: self.pick_btn.setChecked(False))
+        QShortcut(QKeySequence("Ctrl+E"), self, self._export)
+        QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
+        self._update_undo_buttons()
+
+    # ================================================================== ongedaan maken
+    def _push_undo(self, kind: str | None = None, photo: Photo | None = None,
+                   snapshot: proc.EditSettings | None = None):
+        """Bewaar de huidige instellingen vóór een wijziging.
+
+        Wijzigingen van hetzelfde soort kort na elkaar (slepen, schuiven) worden
+        samengevoegd tot één stap.
+        """
+        photo = photo or self.photos[self.index]
+        now = time.monotonic()
+        last_path, last_kind, last_t = self._last_change
+        if kind and (last_path, last_kind) == (photo.path, kind) and now - last_t < MERGE_SECONDS:
+            self._last_change = (photo.path, kind, now)
+            return
+        self._last_change = (photo.path, kind, now)
+        stack = self._undo.setdefault(photo.path, [])
+        stack.append(snapshot or replace(photo.settings))
+        del stack[:-UNDO_LIMIT]
+        self._redo.pop(photo.path, None)
+        self._update_undo_buttons()
+
+    def undo(self):
+        self._step(self._undo, self._redo)
+
+    def redo(self):
+        self._step(self._redo, self._undo)
+
+    def _step(self, source, target):
+        if not self.photos or self._rot_img is None:
+            return
+        path = self._current_path()
+        stack = source.get(path)
+        if not stack:
+            return
+        target.setdefault(path, []).append(replace(self.s))
+        snap = stack.pop()
+        for f in fields(snap):  # in place: het settings-object wordt gedeeld met MainWindow
+            setattr(self.s, f.name, getattr(snap, f.name))
+        self._last_change = (None, None, 0.0)
+        self.pick_btn.setChecked(False)
+        self._update_rot_img()
+        self._sync_controls()
+        self._refresh_negative()
+        self._recompute_positive()
+        self._update_undo_buttons()
+
+    def _update_undo_buttons(self):
+        path = self._current_path()
+        self.undo_btn.setEnabled(bool(self._undo.get(path)))
+        self.redo_btn.setEnabled(bool(self._redo.get(path)))
+
+    # ================================================================== navigatie
+    def set_photos(self, photos: list[Photo], index: int = 0):
+        self.photos = photos
+        valid = {p.path for p in photos}
+        for k in list(self._cache):
+            if k not in valid:
+                del self._cache[k]
+        self.show_index(index)
+
+    def show_index(self, i: int):
+        if not self.photos or not 0 <= i < len(self.photos):
+            return
+        self.index = i
+        self.pick_btn.setChecked(False)
+        if self._full is not None and self._full[0] != self.photos[i].path:
+            self._full = None  # geheugen vrijgeven (~300 MB per foto)
+        self.status_lbl.clear()
+        photo = self.photos[i]
+        self.title_lbl.setText(f"{os.path.basename(photo.path)}   ({i + 1} / {len(self.photos)})")
+        self.prev_btn.setEnabled(i > 0)
+        self.next_btn.setEnabled(i < len(self.photos) - 1)
+        self._update_undo_buttons()
+
+        if photo.path in self._cache:
+            self._cache.move_to_end(photo.path)
+            self._activate()
+        else:
+            self._rot_img = None
+            self._pos_idx = None
+            self.neg_canvas.set_image(None)
+            self.neg_canvas.set_crop(None)
+            self.pos_canvas.set_image(None)
+            msg = self._errors.get(photo.path)
+            self.neg_canvas.set_placeholder(f"Kan niet laden:\n{msg}" if msg else "Laden…")
+            self._request(photo.path)
+        for j in (i + 1, i - 1):  # alvast de buren laden
+            if 0 <= j < len(self.photos):
+                self._request(self.photos[j].path)
+
+    def _go_back(self):
+        self.pick_btn.setChecked(False)
+        self.backRequested.emit()
+
+    def _request(self, path):
+        if path in self._cache or path in self._pending or path in self._errors:
+            return
+        self._pending.add(path)
+        self._loader.submit(path, _load_working_and_size, path)
+
+    def _on_loaded(self, path, result):
+        img, size = result
+        self._pending.discard(path)
+        self._full_sizes[path] = size
+        self._cache[path] = img
+        current = self._current_path()
+        while len(self._cache) > CACHE_SIZE:
+            oldest = next(k for k in self._cache if k != current)
+            del self._cache[oldest]
+        if path == current:
+            self._activate()
+
+    def _on_load_failed(self, path, msg):
+        self._pending.discard(path)
+        self._errors[path] = msg
+        if path == self._current_path():
+            self.neg_canvas.set_placeholder(f"Kan niet laden:\n{msg}")
+
+    def _current_path(self):
+        return self.photos[self.index].path if self.photos else None
+
+    @property
+    def s(self) -> proc.EditSettings:
+        return self.photos[self.index].settings
+
+    # ================================================================== verwerking
+    def _activate(self):
+        s = self.s
+        self._update_rot_img()
+        if s.crop is None:
+            s.crop = proc.auto_crop(self._rot_img)
+        if s.film_base is None:
+            s.film_base = proc.estimate_film_base(self._rot_img, s.crop)
+            s.base_source = "auto"
+        self._sync_controls()
+        self._refresh_negative()
+        self._recompute_positive()
+        self._check_exposure()
+
+    def _check_exposure(self):
+        frac = proc.saturated_fraction(self._rot_img, self.s.crop)
+        if frac > 0.002:
+            self.status_lbl.setText(
+                f"<span style='color:#e8a33d'>⚠ {frac:.1%} van het beeld is overbelicht in de scan "
+                "(wit in het negatief, zwart in het positief). Die informatie is verloren; "
+                "fotografeer het negatief korter belicht.</span>")
+
+    def _update_rot_img(self):
+        """Werkbeeld in de huidige draaiing + wat 100% (1:1 met het origineel) is."""
+        path = self._current_path()
+        self._rot_img = proc.rotated(self._cache[path], self.s.rotation)
+        fw, fh = self._full_sizes.get(path, (self._rot_img.shape[1], self._rot_img.shape[0]))
+        if self.s.rotation % 2:
+            fw, fh = fh, fw
+        k = fw / self._rot_img.shape[1]
+        for c in (self.neg_canvas, self.pos_canvas):
+            c.set_full_scale(k)
+            c.clear_detail()
+
+    # ================================================================== 1:1 detail
+    def _on_detail_requested(self, which, seq, region):
+        if self._rot_img is None:
+            return
+        path = self._current_path()
+        canvas = self.neg_canvas if which == "neg" else self.pos_canvas
+        if self._full is None or self._full[0] != path:
+            canvas.set_detail_loading(True)
+            if self._full_loading != path:
+                self._full_loading = path
+                self._full = None
+                self._full_loader.submit(path, load_full, path)
+            return  # na het laden vragen de canvassen opnieuw
+        full_rot = np.rot90(self._full[1], self.s.rotation)  # view, geen kopie
+        self._detail_runner.submit(
+            f"{which}|{seq}|{path}", _render_detail, which, full_rot, region, replace(self.s),
+            self._pp, self.show_wb_chk.isChecked(), self._rot_img)
+
+    def _on_detail_done(self, key, result):
+        which, seq, path = key.split("|", 2)
+        if path != self._current_path():
+            return
+        arr, region = result
+        (self.neg_canvas if which == "neg" else self.pos_canvas).set_detail(int(seq), region, arr)
+
+    def _on_full_loaded(self, path, arr):
+        self._full_loading = None
+        if path != self._current_path():
+            return  # intussen verder gebladerd
+        self._full = (path, arr)
+        self.neg_canvas.request_detail()
+        self.pos_canvas.request_detail()
+
+    def _on_full_failed(self, path, msg):
+        self._full_loading = None
+        for c in (self.neg_canvas, self.pos_canvas):
+            c.set_detail_loading(False)
+        self.status_lbl.setText(f"Volle resolutie laden mislukt: {msg}")
+
+    def _sync_controls(self):
+        s = self.s
+        self.auto_bal_chk.blockSignals(True)
+        self.auto_bal_chk.setChecked(s.auto_balance)
+        self.auto_bal_chk.blockSignals(False)
+        self.exposure_sl.set_value(s.exposure)
+        self.contrast_sl.set_value(s.contrast)
+        self.saturation_sl.set_value(s.saturation)
+        self.chroma_sl.set_value(s.chroma_nr)
+        self._update_swatch()
+
+    def _update_swatch(self):
+        s = self.s
+        if s.film_base is None:
+            return
+        r, g, b = proc.color_to_display(s.film_base)
+        self.swatch.setStyleSheet(f"background: rgb({r},{g},{b}); border: 1px solid #888;")
+        src = "gekozen met pipet" if s.base_source == "picked" else "automatisch geschat"
+        self.base_lbl.setText(f"{src}\nRGB {r}, {g}, {b}")
+
+    def _refresh_negative(self):
+        if self._rot_img is None:
+            return
+        base = self.s.film_base if self.show_wb_chk.isChecked() else None
+        self.neg_canvas.set_image(proc.render_negative(self._rot_img, base))
+        self.neg_canvas.set_crop(self.s.crop)
+
+    def _recompute_positive(self):
+        if self._rot_img is None:
+            return
+        s = self.s
+        self._pp = proc.positive_params(self._rot_img, s.crop, s.film_base, s.auto_balance)
+        self._pos_idx, self._pos_stops = proc.positive_index(
+            self._rot_img, s.crop, s.film_base, s.auto_balance, self._pp,
+            s.chroma_nr, self.pos_canvas.full_scale())
+        self._apply_tone()
+
+    def _apply_tone(self):
+        if self._pos_idx is None:
+            return
+        self.pos_canvas.set_image(proc.preview_positive(self._pos_idx, self._pos_stops, self.s))
+
+    # ================================================================== acties
+    def _on_pick_toggled(self, on):
+        self.neg_canvas.set_pick_mode(on)
+        self.neg_canvas.set_crop_editable(not on)
+        if on:
+            self.status_lbl.setText("Klik in het negatief op een stuk onbelichte film "
+                                    "(de oranje rand tussen de beelden of bij de perforatie).")
+        else:
+            self.status_lbl.clear()
+
+    def _on_pick(self, nx, ny):
+        if self._rot_img is None:
+            return
+        self._push_undo()
+        s = self.s
+        s.film_base = proc.sample_color(self._rot_img, nx, ny)
+        s.base_source = "picked"
+        self.pick_btn.setChecked(False)
+        self._update_swatch()
+        self._refresh_negative()
+        self._recompute_positive()
+
+    def _auto_base(self):
+        if self._rot_img is None:
+            return
+        self._push_undo()
+        s = self.s
+        s.film_base = proc.estimate_film_base(self._rot_img, s.crop)
+        s.base_source = "auto"
+        self._update_swatch()
+        self._refresh_negative()
+        self._recompute_positive()
+
+    def _apply_base_all(self):
+        s = self.s
+        if s.film_base is None:
+            return
+        for p in self.photos:
+            self._push_undo(photo=p)
+            p.settings.film_base = s.film_base
+            p.settings.base_source = s.base_source
+        self.status_lbl.setText(f"Filmbasis toegepast op {len(self.photos)} foto's.")
+
+    def _on_crop_changing(self, crop):
+        if self._rot_img is None:
+            return
+        self.s.crop = tuple(crop)
+        self._pos_timer.start()
+
+    def _on_crop_drag_started(self):
+        self._drag_snapshot = replace(self.s) if self._rot_img is not None else None
+
+    def _on_crop_edited(self, crop):
+        self._on_crop_changing(crop)
+        snap, self._drag_snapshot = self._drag_snapshot, None
+        if snap is not None and snap.crop != self.s.crop:
+            self._push_undo(snapshot=snap)
+
+    def _set_crop(self, crop):
+        if self._rot_img is None:
+            return
+        self._push_undo()
+        self.s.crop = tuple(crop)
+        self.neg_canvas.set_crop(self.s.crop)
+        self._recompute_positive()
+
+    def _auto_crop(self):
+        if self._rot_img is not None:
+            self._set_crop(proc.auto_crop(self._rot_img))
+
+    def _rotate(self, delta):
+        if self._rot_img is None:
+            return
+        self._push_undo()
+        s = self.s
+        s.rotation = (s.rotation + delta) % 4
+        s.crop = proc.rotate_crop(s.crop, delta)
+        self._update_rot_img()
+        self._refresh_negative()
+        self._recompute_positive()
+
+    def _rotate_all_180(self):
+        for p in self.photos:
+            self._push_undo(photo=p)
+            st = p.settings
+            st.rotation = (st.rotation + 2) % 4
+            if st.crop is not None:
+                st.crop = proc.rotate_crop(st.crop, 2)
+        self._last_change = (None, None, 0.0)
+        if self._rot_img is not None:
+            self._update_rot_img()
+            self._refresh_negative()
+            self._recompute_positive()
+        self.status_lbl.setText(f"{len(self.photos)} foto's 180° gedraaid. "
+                                "Ctrl+Z draait de huidige foto terug.")
+
+    # ================================================================== export
+    def _export(self):
+        if not self.photos or getattr(self, "_export_thread", None) is not None:
+            return
+        self.pick_btn.setChecked(False)
+        dlg = ExportDialog(self._current_path(), len(self.photos), self)
+        if dlg.exec() != ExportDialog.DialogCode.Accepted:
+            return
+        photos = self.photos if dlg.export_all() else [self.photos[self.index]]
+        out_dir = dlg.out_dir()
+
+        prog = QProgressDialog("Exporteren…", "Annuleren", 0, len(photos), self)
+        prog.setWindowTitle("Exporteren")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(0)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
+        prog.setValue(0)
+
+        thread = ExportThread(photos, out_dir, dlg.formats(), dlg.quality(), self)
+        errors: list[str] = []
+        thread.progress.connect(lambda i, name: (prog.setValue(i), prog.setLabelText(
+            f"Exporteren {i + 1} van {len(photos)}: {name}")))
+        thread.failed.connect(lambda name, err: errors.append(f"{name}: {err}"))
+        prog.canceled.connect(thread.cancel)
+        prog.canceled.connect(lambda: prog.setLabelText("Annuleren na de huidige foto…"))
+
+        def finished(done, cancelled):
+            prog.close()
+            self._export_thread = None
+            thread.deleteLater()
+            self._show_export_result(done, cancelled, errors, out_dir)
+
+        thread.finished_all.connect(finished)
+        self._export_thread = thread
+        thread.start()
+
+    def _show_export_result(self, done, cancelled, errors, out_dir):
+        word = "foto" if done == 1 else "foto's"
+        msg = f"{done} {word} geëxporteerd naar:\n{out_dir}"
+        if cancelled:
+            msg += "\n\nGeannuleerd."
+        if errors:
+            msg += "\n\nMislukt:\n" + "\n".join(errors[:10])
+        box = QMessageBox(QMessageBox.Icon.Warning if errors else QMessageBox.Icon.Information,
+                          "Exporteren", msg, parent=self)
+        open_btn = box.addButton("Map openen", QMessageBox.ButtonRole.ActionRole) if done else None
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if open_btn is not None and box.clickedButton() is open_btn:
+            os.startfile(out_dir)
+
+    def _on_auto_balance(self, on):
+        self._push_undo()
+        self.s.auto_balance = on
+        self._recompute_positive()
+
+    def _on_exposure(self, v):
+        self._push_undo("exposure")
+        self.s.exposure = v
+        self._apply_tone()
+
+    def _on_contrast(self, v):
+        self._push_undo("contrast")
+        self.s.contrast = v
+        self._apply_tone()
+
+    def _on_chroma_nr(self, v):
+        self._push_undo("chroma_nr")
+        self.s.chroma_nr = v
+        self.pos_canvas.content_changed()
+        self._chroma_timer.start()
+
+    def _on_saturation(self, v):
+        self._push_undo("saturation")
+        self.s.saturation = v
+        self._apply_tone()
+
+    def _reset_tone(self):
+        self._push_undo()
+        s = self.s
+        s.exposure = 0.0
+        s.contrast = 0.0
+        s.saturation = 0.0
+        s.chroma_nr = proc.EditSettings.chroma_nr
+        s.auto_balance = True
+        self._sync_controls()
+        self._recompute_positive()

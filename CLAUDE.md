@@ -1,0 +1,150 @@
+# Negative Converter — overdracht voor AI-agents
+
+Lees dit eerst. Dit bestand beschrijft wat de gebruiker wil, hoe de app werkt, welke keuzes
+bewust gemaakt zijn (en waarom), en wat er nog open staat. Werk het bij als je iets
+wezenlijks verandert.
+
+## Doel
+
+Windows-desktopapp om **met een spiegelreflex/systeemcamera gefotografeerde kleurnegatieven**
+(RAW, ook JPG/TIFF) om te zetten naar positieven en te bewerken. Uiteindelijk als **.exe**
+(PyInstaller) — dat komt pas als laatste.
+
+Workflow: importscherm (foto's/map toevoegen, slepen) → per foto bewerken (links negatief,
+rechts positief) → exporteren.
+
+## Over de gebruiker en werkwijze
+
+- Communiceer in het **Nederlands**. UI-teksten en codecommentaar zijn ook Nederlands.
+- Fotograaf, geen beeldverwerkingsexpert: leg keuzes kort en concreet uit, in gewone taal.
+- Wil **resultaten zien die kloppen op zijn echte scans**. Werkwijze die goed beviel:
+  iets bouwen → meten/visueel controleren op de echte scans (contactsheets, 100%-crops,
+  voor/na) → pas dan rapporteren. Claims onderbouwen met metingen.
+- Voegt per sessie een paar features toe; vraagt vaak "kan X?" — antwoord eerlijk (incl.
+  beperkingen), doe een voorstel, en bouw het als hij dat wil.
+- Perfectie op auto-crop is níet nodig ("een klein lijntje is prima") — handmatig bijstellen
+  moet wel altijd kunnen.
+- Hij herstart de app zelf; na wijzigingen kun je hem starten met
+  `Start-Process .\.venv\Scripts\pythonw.exe -ArgumentList main.py,test_scans`.
+
+## Opstelling van de gebruiker (belangrijk voor tuning)
+
+- Camera: **Sony, ARW**, 6024×4024. Kleurnegatief (oranje masker), 35mm.
+- Film in een **zwarte houder**; tussen beeld en houder een smalle witte strook onbelichte
+  film (filmrand, ~10–20 px op werkresolutie). Lichtbron is niet helemaal gelijkmatig.
+- Frames staan **op hun kop** (daarom de knop "Alle foto's 180° draaien").
+- Hij fotografeerde met **automatische belichting**: de belichting wisselt per frame en is
+  ~2 stops te laag (meer ruis). Advies gegeven: M-stand, ISO 100, filmrand net onder clipping.
+  Frame DSC08450 is juist overbelicht (filmbasis verzadigd → waarschuwing in de app).
+- DSC08450–08452 zijn hetzelfde frame (3 opnames, iets verschoven) — handig om sensorruis
+  te meten (verschil = ruis, gemeenschappelijk = korrel).
+- **`test_scans/` staat niet in git** (~700 MB, `.gitignore`). Op een andere computer zelf
+  kopiëren naar `test_scans/` in de projectmap.
+
+## Starten en testen
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py              # of: main.py test_scans  (map direct importeren)
+.\.venv\Scripts\python.exe tests\test_processing.py   # synthetisch negatief, geen scans nodig
+```
+
+UI headless testen: `QT_QPA_PLATFORM=offscreen` (screenshots via `win.grab()`; tekst wordt
+dan als blokjes getoond — geen fonts, geen bug). Zet `PYTHONIOENCODING=utf-8` als je
+tekst met ⚠/σ e.d. print (Windows-console is cp1252).
+
+## Structuur
+
+| Bestand | Inhoud |
+|---|---|
+| `main.py` | Start, donker Fusion-thema, `QSettings`-organisatie |
+| `negconv/imageio.py` | RAW/bitmap inlezen, thumbnails, `full_size()` |
+| `negconv/processing.py` | Alle beeldverwerking (pure numpy/OpenCV, geen Qt) + `EditSettings` |
+| `negconv/export.py` | Export op volle resolutie (JPG 8-bit / TIFF 16-bit) |
+| `negconv/ui/main_window.py` | Stack import ↔ editor; bewaart `EditSettings` per pad (alleen in geheugen) |
+| `negconv/ui/import_view.py` | Importscherm met thumbnails (achtergrondthreads) |
+| `negconv/ui/editor_view.py` | Bewerkscherm, undo/redo, 1:1-detail, export-flow |
+| `negconv/ui/canvas.py` | Beeldweergave: crop-kader slepen, pipet, zoom/pan, 1:1-detailoverlay |
+| `negconv/ui/export_dialog.py` | Exportdialoog + `ExportThread` |
+| `negconv/ui/workers.py` | `TaskRunner` (QThreadPool → signals) |
+
+## Beeldpijplijn en bewuste keuzes
+
+1. **RAW inlezen zonder afkappen** (`imageio._load_raw`): LibRaw levert alleen camera-RGB
+   (`user_wb=[1,1,1,1]`, `output_color=raw`, `adjust_maximum_thr=0`); witbalans + cam→sRGB
+   matrix (afgeleid uit `rgb_xyz_matrix`, zoals dcraw) doen we zelf in float.
+   *Waarom:* camera-WB (rood ×2,3) + matrix in LibRaw kapten het rode kanaal af — precies het
+   oranje masker. Alles wordt geschaald naar max 1.0; **sensor-verzadigde pixels worden exact
+   (1,1,1)** (wordt gebruikt voor de overbelichtingswaarschuwing en filmbasis-schatting).
+2. **Werkbeeld** = half_size RAW verkleind tot max 2000 px (snel bewerken). Volle resolutie
+   alleen voor export en 1:1-zoom. Half en vol komen binnen ~0,3% overeen (gecontroleerd).
+3. **Filmbasis** (witbalans negatief): pipet (mediaan van een vlakje) of automatisch
+   (`estimate_film_base`: lichtste niet-verzadigde pixels in de strook rond de crop, anders
+   binnen de crop). Linker beeld toont het negatief met filmbasis → neutraal.
+4. **Inversie**: dichtheid `D = -log10(T / T_base)`; per kanaal **zwartpunt (0,1%) en
+   witpunt (99,7%)** → genormaliseerd x (0..1). `positive_params()` wordt op het **werkbeeld**
+   berekend en óók voor export/1:1 gebruikt → preview, 100%-weergave en export zijn gelijk.
+5. **Tooncurve = "fotopapier"** (`tone_curve`): belichting = verschuiving in log-ruimte, dan
+   pivot (0,47 → middengrijs) en S-curve (`PAPER_CONTRAST` 1,3); daarna verzadiging rond
+   Rec.709-luminantie (`BASE_SATURATION` 1,15 bij schuif 0).
+   *Waarom:* de eerdere exponentiële curve gaf nooit echt zwart (~48/255) → "log-look".
+   Constanten zijn gekozen door varianten naast elkaar te zetten op 5 echte scans; de
+   gebruiker vond het resultaat "stukken beter".
+6. **Kleurruis verminderen** (`chroma_denoise`, standaard **0**): gaussische blur op alleen
+   het kleurdeel van x (luma-gewichten 0,25/0,5/0,25), σ = 0–3 px van het origineel
+   (gedeeld door de schaal op het werkbeeld). Helderheid/korrel blijft exact gelijk.
+   Gemeten: σ2 haalt ~80% van de kleurruis weg. Helderheidsruis ≈ even groot als de korrel —
+   daar helpt alleen betere belichting (of stacken).
+7. **Preview** in twee stappen: zware stap (`positive_index`: dichtheid → LUT-index, incl.
+   kleurruisfilter) en lichte stap (`preview_positive`: LUT + verzadiging, ~45 ms).
+   Export gebruikt de exacte float-weg (`render_positive`) in stroken van 256 rijen met
+   `NR_PAD` marge (geen naden). De 1:1-weergave gebruikt de snelle LUT-weg (`fast=True`,
+   ≤1/255 afwijking).
+8. **Auto-crop** (`auto_crop`): mediaanprofielen van log-beeld, per kant de **sterkste rand**
+   (meestal houder) + marge 1,5%. Bewust simpel: ingewikkeldere "vind de binnenste
+   filmrand"-heuristieken sneden bij echte scans soms in het beeld. Er blijft soms een dun
+   randje — dat is akkoord, handmatig bijstellen kan.
+
+## UI-gedrag (zoals de gebruiker het wil)
+
+- Crop-kader in het negatief: randen/hoeken slepen, binnenin slepen = verplaatsen (alleen
+  als niet ingezoomd). Auto crop / Hele beeld / 90° draaien / alle foto's 180°.
+- **Zoom**: scrollen rond de muis; dubbelklik = 100% ↔ passend; slepen/middelste knop =
+  verschuiven. **100% = 1 pixel van het origineel per schermpixel** (gecorrigeerd voor
+  Windows-schaling). Voorbij het werkbeeld laadt de editor de volle resolutie van de huidige
+  foto (~2–3 s, ~300 MB, vrijgegeven bij volgende foto) en rendert alleen het zichtbare stuk
+  in een worker (`_render_detail`). Bij bewerken op 100% wordt alleen het zichtbare stuk
+  vernieuwd (~100–160 ms).
+- **Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z**: per foto een eigen geschiedenis van `EditSettings`-
+  snapshots; sleep-/schuifbewegingen worden samengevoegd tot één stap.
+- PageUp/PageDown = vorige/volgende, P = pipet, Esc = pipet uit, Ctrl+E = exporteren.
+- Export: huidige of alle foto's, JPG (kwaliteit) en/of TIFF 16-bit, standaardmap
+  `<bronmap>/positief`, keuzes onthouden via `QSettings`. Bestaande bestanden worden
+  overschreven.
+
+## Valkuilen die al eens misgingen
+
+- rawpy: twee keer `postprocess()` op hetzelfde object terwijl er een view op
+  `raw_image_visible` openstaat → **segfault**. Per stap opnieuw `rawpy.imread`.
+- RAW/bitmaps openen via file-object / `np.fromfile` + `cv2.imdecode` (niet-ASCII paden).
+- Export schrijft via `cv2.imencode(...).tofile()` om dezelfde reden.
+- Achtergrondtaken die klaar zijn nadat het venster sluit: `workers._Task._emit` vangt de
+  `RuntimeError` af; lopende export wordt bij sluiten netjes gestopt (`closeEvent`).
+- `EditSettings` wordt gedeeld tussen MainWindow en editor: bij undo **in place** muteren,
+  niet vervangen.
+
+## Status en mogelijke volgende stappen
+
+Klaar: import, editor (negatief/positief, pipet, auto-crop + handmatig, draaien), tooncurve,
+verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
+bij overbelichting.
+
+Nog niet gedaan / ideeën (niet toegezegd, eerst met de gebruiker afstemmen):
+- **Bewerkingen worden niet opgeslagen** tussen sessies (alleen in geheugen). Sidecar-bestand
+  of projectbestand is waarschijnlijk de eerstvolgende behoefte.
+- .exe bouwen met PyInstaller (rawpy/OpenCV/PySide6 meenemen; testen op schone machine).
+- Stacken: meerdere opnames van hetzelfde frame uitlijnen (`cv2.phaseCorrelate` werkte
+  prima, rest-fout ~0,1 px) en middelen → ruis /√N, korrel blijft. Besproken, niet gebouwd.
+- Fijne rotatie / rechtzetten van scheve scans; instellingen kopiëren naar andere foto's;
+  zwart-witmodus; EXIF/ICC-profiel in export.

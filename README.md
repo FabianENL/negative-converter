@@ -1,0 +1,49 @@
+# Negative Converter
+
+Windows-app om met een spiegelreflexcamera gescande negatieven (RAW of JPG) om te zetten naar positieven.
+
+## Starten (ontwikkeling)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
+```
+
+Testen (synthetisch negatief, geen scans nodig):
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_processing.py
+```
+
+Achtergrond, ontwerpkeuzes en openstaande punten: zie [CLAUDE.md](CLAUDE.md).
+
+## Werking
+
+1. **Importeren** – foto's of een map toevoegen (of slepen). RAW (NEF, CR2, CR3, ARW, RAF, DNG, …), JPG, TIFF, PNG.
+2. **Bewerken** – per foto: links het negatief, rechts het positief.
+   - **Auto crop** zoekt het beeldvlak binnen filmrand/houder; het kader is met de muis bij te stellen.
+   - **Pipet** (sneltoets `P`): klik op onbelichte film (oranje rand) om de filmbasis/witbalans te zetten.
+     *Toepassen op alle foto's* is handig voor een hele filmrol.
+   - Positief: automatische kleurbalans, belichting, contrast, verzadiging en
+     kleurruis verminderen (dubbelklik op een slider = standaardwaarde).
+     Kleurruis strijkt alleen de kleurinformatie glad: gekleurde sensorruis verdwijnt,
+     de filmkorrel (helderheid) blijft. Beoordelen op 100%.
+   - Minder ruis bij de opname: M-stand, ISO 100, filmrand net onder clipping belichten.
+   - *Alle foto's 180° draaien* voor een rol die op z'n kop is gefotografeerd.
+   - Zoomen: scrollen (rond de muis), dubbelklik = 100% / passend, slepen = verschuiven.
+     100% is 1:1 met het origineel (één fotopixel per schermpixel): bij inzoomen wordt de
+     volle resolutie van de huidige foto op de achtergrond geladen en het zichtbare stuk
+     scherp gerenderd, om korrel en scherpte te beoordelen.
+   - `PageUp` / `PageDown`: vorige / volgende foto.
+   - `Ctrl+Z`: ongedaan maken, `Ctrl+Y` / `Ctrl+Shift+Z`: opnieuw (per foto).
+
+3. **Exporteren** (`Ctrl+E`) – huidige foto of alle foto's, als JPG (8-bit) en/of TIFF (16-bit),
+   op volle resolutie. Standaard naar de submap `positief` naast de originelen.
+
+## Structuur
+
+- `negconv/imageio.py` – RAW/bitmap inlezen (rawpy/LibRaw, lineair)
+- `negconv/processing.py` – inversie, filmbasis, auto-crop
+- `negconv/export.py` – export op volle resolutie
+- `negconv/ui/` – Qt-interface (PySide6)
