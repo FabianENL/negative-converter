@@ -6,12 +6,12 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, fields, replace
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QToolButton, QVBoxLayout,
-    QWidget,
+    QApplication, QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
+    QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
 import cv2
@@ -78,13 +78,113 @@ def _render_detail(which: str, full_rot: np.ndarray, region, s: proc.EditSetting
 
 _SLIDER_STYLE = """
 QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {groove}; }}
-QSlider::handle:horizontal {{ background: #d0d0d0; border: 1px solid #222; width: 10px;
+QSlider::handle:horizontal {{ background: {handle}; border: 1px solid #222; width: 10px;
     margin: -5px 0; border-radius: 5px; }}
-QSlider::handle:horizontal:hover {{ background: #ffffff; }}
+QSlider::handle:horizontal:hover {{ background: {hover}; }}
 """
+_HANDLE = ("#d0d0d0", "#ffffff")
+_HANDLE_ARMED = ("#e0a030", "#f2b850")  # ontgrendeld voor scrollen (accentkleur van het thema)
 _GROOVE_PLAIN = "#5a5a5e"
 _GROOVE_TEMP = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f7fd6, stop:0.5 #9a9a9a, stop:1 #e2c13c)"
 _GROOVE_TINT = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4fb85a, stop:0.5 #9a9a9a, stop:1 #c552c0)"
+
+
+class _DisarmFilter(QObject):
+    """Ontgrendelde slider weer vergrendelen bij een klik ergens anders of Escape."""
+
+    def eventFilter(self, obj, e):
+        armed = WheelLockSlider.armed
+        if armed is not None:
+            t = e.type()
+            if t == QEvent.Type.Wheel:
+                armed.wheel_step(e)  # ontgrendeld: scrollen past altijd deze slider aan,
+                return True      # waar de muis ook staat
+            # Alleen widgets: een klik komt eerst binnen bij het venster (QWindow) en pas
+            # daarna bij de slider — anders zou een klik op het bolletje eerst vergrendelen
+            # en de slider zichzelf daarna weer ontgrendelen.
+            if (t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                    and obj.isWidgetType() and obj is not armed):
+                armed.set_armed(False)
+            elif (t in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
+                  and e.key() == Qt.Key.Key_Escape):
+                armed.set_armed(False)
+        return False
+
+
+class WheelLockSlider(QSlider):
+    """Slider die alleen op het scrollwiel reageert na één klik op het bolletje.
+
+    Zo verschuif je niet per ongeluk een waarde als je door het paneel scrolt.
+    Ontgrendeld = oranje bolletje; klik ergens anders of Escape vergrendelt weer.
+    Er is steeds hooguit één slider ontgrendeld.
+    """
+
+    armed: "WheelLockSlider | None" = None
+    _filter: _DisarmFilter | None = None
+
+    def __init__(self, groove: str):
+        super().__init__(Qt.Orientation.Horizontal)
+        self._groove = groove
+        self._wheel_rest = 0.0  # restje van touchpad-scrollen (kleiner dan één stap)
+        self._apply_style(False)
+        if WheelLockSlider._filter is None:
+            WheelLockSlider._filter = _DisarmFilter()
+            QApplication.instance().installEventFilter(WheelLockSlider._filter)
+
+    def _apply_style(self, on: bool):
+        handle, hover = _HANDLE_ARMED if on else _HANDLE
+        self.setStyleSheet(_SLIDER_STYLE.format(groove=self._groove, handle=handle, hover=hover))
+
+    def set_armed(self, on: bool):
+        cur = WheelLockSlider.armed
+        if on and cur is not None and cur is not self:
+            cur.set_armed(False)
+        if on == (cur is self):
+            return
+        WheelLockSlider.armed = self if on else None
+        self._wheel_rest = 0.0
+        self._apply_style(on)
+
+    def _on_handle(self, pos) -> bool:
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        hit = self.style().hitTestComplexControl(QStyle.ComplexControl.CC_Slider, opt, pos, self)
+        return hit == QStyle.SubControl.SC_SliderHandle
+
+    def mousePressEvent(self, e):
+        # klik op het bolletje = aan/uit; elders op de groef = vergrendelen
+        on_handle = (e.button() == Qt.MouseButton.LeftButton
+                     and self._on_handle(e.position().toPoint()))
+        self.set_armed(on_handle and WheelLockSlider.armed is not self)
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        # dubbelklik = terug naar standaard en vergrendelen
+        self.set_armed(False)
+        if self.on_double_click is not None:
+            self.on_double_click()
+
+    on_double_click = None  # wordt ingesteld door LabeledSlider
+
+    def wheelEvent(self, e):
+        if WheelLockSlider.armed is not self:
+            e.ignore()  # doorgeven: het paneel scrolt gewoon
+            return
+        self.wheel_step(e)
+
+    def wheel_step(self, e):
+        """Waarde aanpassen met het scrollwiel (ook als de muis elders staat)."""
+        step = max(1, (self.maximum() - self.minimum()) // 200)  # -100..100: 1 per klik
+        self._wheel_rest += e.angleDelta().y() / 120.0
+        n = int(self._wheel_rest)
+        if n:
+            self._wheel_rest -= n
+            self.setValue(self.value() + n * step)
+        e.accept()
+
+    def hideEvent(self, e):
+        self.set_armed(False)
+        super().hideEvent(e)
 
 
 class LabeledSlider(QWidget):
@@ -97,9 +197,8 @@ class LabeledSlider(QWidget):
                  groove: str = _GROOVE_PLAIN):
         super().__init__()
         self.scale, self.fmt = scale, fmt
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider = WheelLockSlider(groove)
         self.slider.setRange(lo, hi)
-        self.slider.setStyleSheet(_SLIDER_STYLE.format(groove=groove))
         self.value_lbl = QLabel()
         self.value_lbl.setMinimumWidth(44)
         self.value_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -111,9 +210,9 @@ class LabeledSlider(QWidget):
         grid.addWidget(self.value_lbl, 0, 1)
         grid.addWidget(self.slider, 1, 0, 1, 2)
         self.slider.valueChanged.connect(lambda v: (self._show(v), on_change(v / scale)))
-        reset = lambda _e: self.slider.setValue(round(default * scale))  # noqa: E731
-        self.slider.mouseDoubleClickEvent = reset
-        name_lbl.mouseDoubleClickEvent = reset  # zoals Lightroom: dubbelklik op de naam
+        self.slider.on_double_click = lambda: self.slider.setValue(round(default * scale))
+        # zoals Lightroom: ook dubbelklik op de naam
+        name_lbl.mouseDoubleClickEvent = lambda _e: self.slider.on_double_click()
         self._show(0)
 
     def _show(self, v):
@@ -875,11 +974,15 @@ class EditorView(QWidget):
         self._recompute_positive()
 
     def _on_slider(self, attr: str, v: float):
+        if not self.photos:
+            return
         self._push_undo(attr)
         setattr(self.s, attr, v)
         self._apply_tone()
 
     def _on_chroma_nr(self, v):
+        if not self.photos:
+            return
         self._push_undo("chroma_nr")
         self.s.chroma_nr = v
         self.pos_canvas.content_changed()

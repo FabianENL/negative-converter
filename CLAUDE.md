@@ -141,6 +141,14 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   Toon / Aanwezigheid, zoals Lightroom), **Tooncurve** (RGB/R/G/B-knoppen, histogram van het
   positief erachter; klik = punt, slepen, dubbelklik/rechtsklik = verwijderen), Detail
   (kleurruis). Dubbelklik op schuif of naam = terug naar 0. Curve-editor: `ui/curve_widget.py`.
+- **Scrollwiel op sliders** (`WheelLockSlider`): klik op het bolletje = ontgrendelen (wordt
+  oranje), nog een klik op het bolletje / klik ergens anders / Escape = vergrendelen
+  (app-brede eventfilter). Ontgrendeld gaat **elke** scroll naar die slider, waar de muis
+  ook staat (dus niet zoomen in het beeld). Vergrendeld scrolt het paneel.
+  1 stap per wielklik (belichting 0,03 stop). Dubbelklik = terug naar 0 én vergrendelen.
+- **Dubbelkliktijd 200 ms** (`main.DOUBLE_CLICK_MS`, app-breed): de Windows-standaard van
+  500 ms zag een bewuste tweede klik vaak als dubbelklik; 125 ms was te kort (echte dubbelklik
+  werkte niet meer). 200 ms door de gebruiker goedgekeurd.
 - **Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z**: per foto een eigen geschiedenis van `EditSettings`-
   snapshots; sleep-/schuifbewegingen worden samengevoegd tot één stap.
 - PageUp/PageDown = vorige/volgende, P = pipet, Esc = pipet uit, Ctrl+E = exporteren.
@@ -158,6 +166,12 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   `RuntimeError` af; lopende export wordt bij sluiten netjes gestopt (`closeEvent`).
 - `EditSettings` wordt gedeeld tussen MainWindow en editor: bij undo **in place** muteren,
   niet vervangen.
+- App-brede eventfilter: een muisklik komt eerst binnen bij het **venster** (QWindow), pas
+  daarna bij de widget. Filter alleen op `obj.isWidgetType()`, anders reageert hij dubbel.
+  Headless testen met `QTest.mouseClick(widget, …)` slaat het venster over en mist dit —
+  klik via `QTest.mouseClick(window.windowHandle(), …)` om het echte pad te testen.
+- Een tweede klik binnen de dubbelkliktijd komt als `MouseButtonDblClick` binnen, níet als
+  press: houd daar rekening mee bij aan/uit-klikgedrag.
 
 ## Status en mogelijke volgende stappen
 

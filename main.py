@@ -6,6 +6,9 @@ from PySide6.QtWidgets import QApplication
 from negconv.ui.main_window import MainWindow
 
 
+DOUBLE_CLICK_MS = 200  # 125 was te kort (dubbelklik werkte niet meer), 500 te lang
+
+
 def dark_palette() -> QPalette:
     p = QPalette()
     c = {
@@ -34,6 +37,9 @@ def main():
     app.setOrganizationName("NegativeConverter")  # voor QSettings (onthouden exportkeuzes)
     app.setStyle("Fusion")
     app.setPalette(dark_palette())
+    # Windows-standaard (500 ms) is te lang: een bewuste tweede klik (bv. slider-bolletje
+    # vergrendelen) werd dan als dubbelklik gezien
+    app.styleHints().setMouseDoubleClickInterval(DOUBLE_CLICK_MS)
     win = MainWindow()
     win.show()
     if len(sys.argv) > 1:  # bestanden/mappen als argument meegeven kan ook
