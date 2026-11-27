@@ -98,6 +98,50 @@ def test_chroma_nr_keeps_luminance():
     assert (y - (y @ w)[..., None]).std() < 0.3 * (x - (x @ w)[..., None]).std()  # kleurruis weg
 
 
+def _all_adjustments(s):
+    s.chroma_nr, s.exposure, s.saturation = 0.5, 0.3, 0.2
+    s.temperature, s.tint = 0.4, -0.3
+    s.highlights, s.shadows, s.whites, s.blacks = -0.6, 0.5, 0.3, -0.4
+    s.clarity, s.vibrance = 0.7, 0.5
+    s.curve_rgb = ((0.0, 0.0), (0.25, 0.2), (0.75, 0.8), (1.0, 1.0))
+    s.curve_r = ((0.0, 0.05), (0.5, 0.55), (1.0, 1.0))
+    s.curve_b = ((0.0, 0.0), (1.0, 0.9))
+    return s
+
+
+def test_all_sliders_seamless_and_preview_matches_export():
+    img = synthetic_negative()
+    s = _all_adjustments(_settings(img))
+    pp = P.positive_params(img, s.crop, s.film_base, True)
+    c = np.ascontiguousarray(P.apply_crop(img, s.crop))
+    whole = P.render_positive(c, s.film_base, pp, s)
+    h, w = c.shape[:2]
+    parts = np.vstack([P.render_positive_region(c, 0, y, w, min(h, y + 256), s.film_base, pp, s)
+                       for y in range(0, h, 256)])
+    assert np.abs(parts - whole).max() < 1e-3, np.abs(parts - whole).max()
+    fast = P.render_positive_region(c, 0, 0, w, h, s.film_base, pp, s, fast=True).astype(int)
+    diff = np.abs(fast - (whole * 255 + 0.5).astype(int))
+    assert diff.max() <= 2 and diff.mean() < 0.3, (diff.max(), diff.mean())
+
+
+def test_curve_passes_through_points_and_identity():
+    pts = ((0.0, 0.1), (0.3, 0.2), (0.6, 0.8), (1.0, 0.95))
+    xs = np.array([p[0] for p in pts])
+    assert np.allclose(P.eval_curve(pts, xs), [p[1] for p in pts])
+    y = P.eval_curve(pts, np.linspace(0, 1, 1001))
+    assert np.all(np.diff(y) >= -1e-12)  # oplopende punten -> geen doorschieten
+    assert P.post_table(P.EditSettings()) is None
+
+
+def test_temperature_warms():
+    img = synthetic_negative()
+    s = _settings(img)
+    idx, stops = P.positive_index(img, s.crop, s.film_base, True)
+    s.temperature = 0.5
+    out = P.preview_positive(idx, stops, s).astype(float).reshape(-1, 3).mean(0)
+    assert out[0] > out[2] + 5, out
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

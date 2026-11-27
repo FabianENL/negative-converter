@@ -25,6 +25,20 @@ class EditSettings:
     contrast: float = 0.0             # -1..1
     saturation: float = 0.0           # -1..1 (0 = standaard)
     chroma_nr: float = 0.0            # kleurruisonderdrukking 0..1
+    # Lightroom-achtige basisregelaars, alle -1..1 (0 = neutraal)
+    temperature: float = 0.0
+    tint: float = 0.0
+    highlights: float = 0.0
+    shadows: float = 0.0
+    whites: float = 0.0
+    blacks: float = 0.0
+    clarity: float = 0.0
+    vibrance: float = 0.0
+    # Tooncurves: punten (invoer, uitvoer) 0..1; tuples zodat kopieën (undo) los staan
+    curve_rgb: tuple = ((0.0, 0.0), (1.0, 1.0))
+    curve_r: tuple = ((0.0, 0.0), (1.0, 1.0))
+    curve_g: tuple = ((0.0, 0.0), (1.0, 1.0))
+    curve_b: tuple = ((0.0, 0.0), (1.0, 1.0))
 
 
 # --------------------------------------------------------------------------- LUT's
@@ -225,30 +239,186 @@ def _normalized(c: np.ndarray, base, pp: PositiveParams) -> np.ndarray:
     return (_density(c, base) - pp.dlo) / (pp.dhi - pp.dlo)
 
 
-def tone_curve(x: np.ndarray, stops: float, exposure: float, contrast: float) -> np.ndarray:
+# Witbalans van het positief (Temperatuur/Tint): verschuiving per kanaal in stops, zoals
+# kleurfilters onder de vergroter. Waarden bij schuif ±1.
+WB_TEMP_STOPS = 0.3   # rood omhoog, blauw omlaag = warmer
+WB_TINT_STOPS = 0.25  # groen omlaag = magenta, omhoog = groen
+
+# Hooglichten / Schaduwen / Witte en Zwarte kleuren: globale aanpassing van de tooncurve
+# (verschuiving van de weergavewaarde bij schuif ±1, op het sterkste punt van het bereik)
+TONE_SHADOWS = 0.15      # piek bij 1/3
+TONE_HIGHLIGHTS = 0.15   # piek bij 2/3
+TONE_BLACKS = 0.15       # werkt op het donkerste stuk; negatief = dieper zwart (afkappen)
+TONE_WHITES = 0.15       # werkt op het lichtste stuk; positief = feller wit (afkappen)
+
+# Helderheid (clarity): lokaal contrast in de middentonen
+CLARITY_SIGMA = 40.0     # straal in pixels van het origineel
+CLARITY_GAIN = 0.8        # positief: meer lokaal contrast
+CLARITY_GAIN_NEG = 0.4    # negatief: zachter (sterker oogt als vlekkerige blur)
+_CLARITY_BOX = int(round(np.sqrt(4 * CLARITY_SIGMA ** 2 + 1))) | 1  # 3x boxfilter ≈ gauss
+CLARITY_PAD = 3 * (_CLARITY_BOX // 2) + 2
+
+VIBRANCE_GAIN = 0.8      # Levendigheid: extra verzadiging voor weinig verzadigde kleuren
+
+IDENTITY_CURVE = ((0.0, 0.0), (1.0, 1.0))
+CURVE_CHANNELS = ("curve_rgb", "curve_r", "curve_g", "curve_b")
+POST_EXACT = 65536       # tabelgrootte voor de export: één stap per 16-bit niveau
+_CH = np.arange(3)
+
+
+def wb_shift(s: "EditSettings") -> np.ndarray:
+    """Verschuiving per kanaal (stops) voor Temperatuur en Tint."""
+    t, m = s.temperature, s.tint
+    return np.array([t * WB_TEMP_STOPS + 0.5 * m * WB_TINT_STOPS,
+                     -m * WB_TINT_STOPS,
+                     -t * WB_TEMP_STOPS + 0.5 * m * WB_TINT_STOPS], np.float32)
+
+
+def tone_curve(x: np.ndarray, stops: float, exposure: float, contrast: float,
+               shift=0.0) -> np.ndarray:
     """Genormaliseerde dichtheid -> weergavewaarde 0..1, zoals afdrukken op fotopapier.
 
     Belichting verschuift in log-ruimte (zoals langer/korter belichten onder de
     vergroter); daarna een S-curve met vast zwart (0) en wit (1).
+    shift: extra verschuiving per kanaal in stops (witbalans), laatste as = kanaal.
     """
-    x = np.clip(x + exposure / stops, 0.0, 1.0)
+    x = np.clip(x + (exposure + np.asarray(shift, np.float32)) / stops, 0.0, 1.0)
     x = np.power(x, np.log(0.5) / np.log(PAPER_PIVOT))
     a = PAPER_CONTRAST * (1.0 + 0.6 * contrast)
     xa = np.power(x, a)
     return xa / (xa + np.power(1.0 - x, a))
 
 
-def apply_saturation(rgb: np.ndarray, saturation: float) -> np.ndarray:
-    """Verzadiging rond de luminantie; saturation -1..1 (0 = standaard). float32 in/uit."""
-    s = BASE_SATURATION * (1.0 + saturation)
+def _tone_adjust(y: np.ndarray, s: "EditSettings") -> np.ndarray:
+    """Hooglichten/Schaduwen/Witte/Zwarte kleuren op een oplopende reeks waarden 0..1."""
+    out = (y
+           + s.shadows * TONE_SHADOWS * 6.75 * y * (1 - y) ** 2
+           + s.highlights * TONE_HIGHLIGHTS * 6.75 * y ** 2 * (1 - y)
+           + s.blacks * TONE_BLACKS * (1 - y) ** 4
+           + s.whites * TONE_WHITES * y ** 4)
+    out = np.maximum.accumulate(out)  # tonen nooit omkeren
+    return np.clip(out, 0.0, 1.0)
+
+
+def eval_curve(points, x: np.ndarray) -> np.ndarray:
+    """Monotone kubische interpolatie (PCHIP) door de curvepunten: vloeiend, zonder
+    doorschieten. Links/rechts van het eerste/laatste punt: vlak."""
+    pts = sorted(points)
+    xp = np.array([p[0] for p in pts], np.float64)
+    yp = np.array([p[1] for p in pts], np.float64)
+    x = np.asarray(x, np.float64)
+    n = len(xp)
+    if n == 2:
+        return np.clip(np.interp(x, xp, yp), 0.0, 1.0)
+    h = np.maximum(np.diff(xp), 1e-6)
+    d = np.diff(yp) / h
+    m = np.zeros(n)
+    for k in range(1, n - 1):
+        if d[k - 1] * d[k] > 0:
+            w1, w2 = 2 * h[k] + h[k - 1], h[k] + 2 * h[k - 1]
+            m[k] = (w1 + w2) / (w1 / d[k - 1] + w2 / d[k])
+
+    def edge(h0, h1, d0, d1):
+        e = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if np.sign(e) != np.sign(d0):
+            return 0.0
+        if np.sign(d0) != np.sign(d1) and abs(e) > abs(3 * d0):
+            return 3 * d0
+        return e
+
+    m[0] = edge(h[0], h[1], d[0], d[1])
+    m[-1] = edge(h[-1], h[-2], d[-1], d[-2])
+    xc = np.clip(x, xp[0], xp[-1])
+    k = np.clip(np.searchsorted(xp, xc, side="right") - 1, 0, n - 2)
+    t = (xc - xp[k]) / h[k]
+    t2, t3 = t * t, t * t * t
+    out = ((2 * t3 - 3 * t2 + 1) * yp[k] + (t3 - 2 * t2 + t) * h[k] * m[k]
+           + (-2 * t3 + 3 * t2) * yp[k + 1] + (t3 - t2) * h[k] * m[k + 1])
+    return np.clip(out, 0.0, 1.0)
+
+
+def _post_identity(s: "EditSettings") -> bool:
+    return (not (s.shadows or s.highlights or s.blacks or s.whites)
+            and all(tuple(getattr(s, c)) == IDENTITY_CURVE for c in CURVE_CHANNELS))
+
+
+def post_table(s: "EditSettings", n: int = LUT_SIZE) -> np.ndarray | None:
+    """Alles na de papiercurve dat per kanaal werkt: Hooglichten/Schaduwen/Witte/Zwarte
+    kleuren en de tooncurves (eerst RGB, dan per kanaal). Tabel (n, 3) over 0..1,
+    of None als er niets verandert."""
+    if _post_identity(s):
+        return None
+    y = np.linspace(0.0, 1.0, n)
+    t = eval_curve(s.curve_rgb, _tone_adjust(y, s))
+    return np.stack([eval_curve(getattr(s, c), t) for c in CURVE_CHANNELS[1:]], axis=1)
+
+
+def _apply_post(rgb: np.ndarray, table: np.ndarray | None) -> np.ndarray:
+    """Tabel (n, 3) over 0..1 toepassen. Kleine invoer (de preview-LUT): interpoleren;
+    groot beeld (export): opzoeken in een tabel met één stap per 16-bit niveau —
+    ~10x sneller dan np.interp en de afwijking is kleiner dan één 16-bit stap."""
+    if table is None:
+        return rgb
+    n = len(table)
+    if rgb.size <= 3 * LUT_SIZE:
+        grid = np.linspace(0.0, 1.0, n)
+        out = np.empty(rgb.shape, np.float32)
+        for c in range(3):
+            out[..., c] = np.interp(rgb[..., c], grid, table[:, c])
+        return out
     rgb = np.ascontiguousarray(rgb, np.float32)
-    y = cv2.transform(rgb, _REC709.reshape(1, 3))       # OpenCV: veel sneller dan numpy
-    out = cv2.addWeighted(rgb, s, cv2.merge([y, y, y]), 1.0 - s, 0.0)
+    planes = []
+    for c, plane in enumerate(cv2.split(rgb)):
+        idx = np.clip(plane * (n - 1) + 0.5, 0, n - 1).astype(np.uint16)
+        planes.append(np.take(table[:, c].astype(np.float32), idx))
+    return cv2.merge(planes)
+
+
+def _box_gauss(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Benadering van een gaussische blur met 3x een boxfilter: snel bij grote straal
+    en verschuivingsinvariant (dus naadloos in stukken te renderen)."""
+    w = int(round(np.sqrt(4 * sigma * sigma + 1))) | 1
+    if w < 3:
+        return img
+    for _ in range(3):
+        img = cv2.blur(img, (w, w), borderType=cv2.BORDER_REFLECT)
+    return img
+
+
+def _finish(rgb: np.ndarray, s: "EditSettings", px_scale: float = 1.0) -> np.ndarray:
+    """Helderheid, Levendigheid en Verzadiging (na de tooncurves). float32 in/uit."""
+    # OpenCV i.p.v. numpy: bewerkingen over (H, W, 3) zijn daarmee ~10x sneller
+    rgb = np.ascontiguousarray(rgb, np.float32)
+    y = cv2.transform(rgb, _REC709.reshape(1, 3))
+    if s.clarity:
+        detail = cv2.subtract(y, _box_gauss(y, CLARITY_SIGMA / px_scale))
+        m = np.clip(y, 0.0, 1.0) * 2.0 - 1.0
+        mid = 1.0 - m * m                                 # vooral in de middentonen
+        gain = CLARITY_GAIN if s.clarity > 0 else CLARITY_GAIN_NEG
+        d = cv2.multiply(detail, mid, scale=s.clarity * gain)
+        rgb = cv2.add(rgb, cv2.merge([d, d, d]))
+        y = cv2.add(y, d)                                 # luma-gewichten tellen op tot 1
+    sat = BASE_SATURATION * (1.0 + s.saturation)
+    y3 = cv2.merge([y, y, y])
+    diff = cv2.subtract(rgb, y3)                          # kleurdeel
+    if s.vibrance:
+        r, g, b = cv2.split(rgb)
+        chroma = cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
+        w = 1.0 - np.minimum(chroma * 2.0, 1.0)           # weinig verzadigd = meer effect
+        k = sat * (1.0 + (s.vibrance * VIBRANCE_GAIN) * w)
+        out = cv2.add(y3, cv2.multiply(diff, cv2.merge([k, k, k])))
+    else:
+        out = cv2.scaleAdd(diff, sat, y3)
     return np.clip(out, 0.0, 1.0, out=out)
 
 
 def _to_uint8(rgb: np.ndarray) -> np.ndarray:
     return cv2.convertScaleAbs(rgb, alpha=255.0)  # afronden + begrenzen in één stap
+
+
+def positive_pad(s: "EditSettings") -> int:
+    """Marge (px) die nodig is om naadloos in stukken te renderen."""
+    return (NR_PAD if s.chroma_nr > 0 else 0) + (CLARITY_PAD if s.clarity else 0)
 
 
 def positive_index(img: np.ndarray, crop: Crop, base, auto_balance: bool,
@@ -261,10 +431,11 @@ def positive_index(img: np.ndarray, crop: Crop, base, auto_balance: bool,
     return _x_to_index(x), pp.stops
 
 
-def positive_lut(stops: float, exposure: float, contrast: float) -> np.ndarray:
-    """Lichte stap voor de preview: LUT-index -> weergavewaarde (float32 0..1)."""
-    x = np.linspace(X_MIN, X_MAX, LUT_SIZE)
-    return tone_curve(x, stops, exposure, contrast).astype(np.float32)
+def positive_lut(stops: float, s: "EditSettings") -> np.ndarray:
+    """Lichte stap voor de preview: LUT-index -> weergavewaarde, per kanaal (LUT_SIZE, 3)."""
+    x = np.linspace(X_MIN, X_MAX, LUT_SIZE)[:, None]
+    y = tone_curve(x, stops, s.exposure, s.contrast, wb_shift(s))
+    return _apply_post(y, post_table(s)).astype(np.float32)
 
 
 def _x_to_index(x: np.ndarray) -> np.ndarray:
@@ -272,9 +443,11 @@ def _x_to_index(x: np.ndarray) -> np.ndarray:
     return np.clip(idx, 0, LUT_SIZE - 1, out=idx).astype(np.uint16)
 
 
-def preview_positive(idx: np.ndarray, stops: float, s: "EditSettings") -> np.ndarray:
-    rgb = positive_lut(stops, s.exposure, s.contrast)[idx]
-    return _to_uint8(apply_saturation(rgb, s.saturation))
+def preview_positive(idx: np.ndarray, stops: float, s: "EditSettings",
+                     px_scale: float = 1.0) -> np.ndarray:
+    """px_scale: zoals bij positive_index (voor de straal van Helderheid)."""
+    rgb = positive_lut(stops, s)[idx, _CH]
+    return _to_uint8(_finish(rgb, s, px_scale))
 
 
 def preview_positive_full(c: np.ndarray, base, pp: PositiveParams, s: "EditSettings") -> np.ndarray:
@@ -287,24 +460,29 @@ def preview_positive_full(c: np.ndarray, base, pp: PositiveParams, s: "EditSetti
 def render_positive(c: np.ndarray, base, pp: PositiveParams, s: "EditSettings") -> np.ndarray:
     """Exacte (niet-gekwantiseerde) versie voor export: uitsnede -> sRGB float32 0..1.
 
-    c op volle resolutie. Bij renderen in stukken NR_PAD marge meegeven (zie
-    render_positive_region), anders ontstaan naden door de kleurruisfilter.
+    c op volle resolutie. Bij renderen in stukken positive_pad() marge meegeven (zie
+    render_positive_region), anders ontstaan naden door de filters.
     """
     x = chroma_denoise(_normalized(c, base, pp), s.chroma_nr)
-    rgb = tone_curve(x, pp.stops, s.exposure, s.contrast)
-    return apply_saturation(rgb.astype(np.float32), s.saturation)
+    rgb = tone_curve(x, pp.stops, s.exposure, s.contrast, wb_shift(s)).astype(np.float32)
+    rgb = _apply_post(rgb, post_table(s, POST_EXACT))
+    return _finish(rgb, s)
 
 
 def render_positive_region(img: np.ndarray, x0: int, y0: int, x1: int, y1: int, base,
-                           pp: PositiveParams, s: "EditSettings", fast: bool = False):
+                           pp: PositiveParams, s: "EditSettings", fast: bool = False,
+                           bounds=None):
     """render_positive voor een rechthoek uit img, met marge zodat filters naadloos zijn.
 
     fast=True: snelle schermversie (uint8) voor de 100%-weergave.
+    bounds: (bx0, by0, bx1, by1) waarbinnen de marge mag vallen (de uitsnede), zodat de
+    rand van het beeld zich gedraagt zoals bij de export. Standaard het hele img.
     """
     h, w = img.shape[:2]
-    pad = NR_PAD if s.chroma_nr > 0 else 0
-    px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
-    px1, py1 = min(w, x1 + pad), min(h, y1 + pad)
+    bx0, by0, bx1, by1 = bounds if bounds is not None else (0, 0, w, h)
+    pad = positive_pad(s)
+    px0, py0 = max(bx0, x0 - pad), max(by0, y0 - pad)
+    px1, py1 = min(bx1, x1 + pad), min(by1, y1 + pad)
     render = preview_positive_full if fast else render_positive
     out = render(np.ascontiguousarray(img[py0:py1, px0:px1]), base, pp, s)
     return out[y0 - py0:y0 - py0 + (y1 - y0), x0 - px0:x0 - px0 + (x1 - x0)]

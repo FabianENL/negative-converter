@@ -65,6 +65,7 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 | `negconv/ui/main_window.py` | Stack import ↔ editor; bewaart `EditSettings` per pad (alleen in geheugen) |
 | `negconv/ui/import_view.py` | Importscherm met thumbnails (achtergrondthreads) |
 | `negconv/ui/editor_view.py` | Bewerkscherm, undo/redo, 1:1-detail, export-flow |
+| `negconv/ui/curve_widget.py` | Tooncurve-editor (punten slepen, histogram, RGB/R/G/B) |
 | `negconv/ui/canvas.py` | Beeldweergave: crop-kader slepen, pipet, zoom/pan, 1:1-detailoverlay |
 | `negconv/ui/export_dialog.py` | Exportdialoog + `ExportThread` |
 | `negconv/ui/workers.py` | `TaskRunner` (QThreadPool → signals) |
@@ -96,10 +97,30 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
    (gedeeld door de schaal op het werkbeeld). Helderheid/korrel blijft exact gelijk.
    Gemeten: σ2 haalt ~80% van de kleurruis weg. Helderheidsruis ≈ even groot als de korrel —
    daar helpt alleen betere belichting (of stacken).
+6b. **Lightroom-achtige regelaars** (alle −1..1, UI toont −100..+100), volgorde in de pijplijn:
+   - *Temperatuur/Tint* (`wb_shift`): verschuiving per kanaal in stops vóór de papiercurve
+     (als kleurfilters onder de vergroter); ±1 = 0,3 / 0,25 stop.
+   - *Hooglichten/Schaduwen/Witte/Zwarte kleuren* (`_tone_adjust`): **globale** curve-
+     aanpassing na de papiercurve (piek bij 2/3, 1/3, wit- en zwartpunt). Niet lokaal zoals
+     in Lightroom — eerlijk benoemen als de gebruiker ernaar vraagt.
+   - *Tooncurves* (`curve_rgb/r/g/b`, punten als tuples i.v.m. undo-kopieën): eerst RGB,
+     dan per kanaal; monotone kubische interpolatie (`eval_curve`, PCHIP) → geen doorschieten.
+   - Alles hierboven werkt per kanaal en wordt samengevoegd tot één LUT `(LUT_SIZE, 3)`;
+     export gebruikt de exacte papiercurve + `post_table` (65536 punten, opzoeken per 16-bit niveau; `np.interp` was 8 s per foto).
+   - *Helderheid* (clarity, `_finish`): lokaal contrast op luminantie, straal 40 px van het
+     origineel (3× boxfilter ≈ gauss, verschuivingsinvariant → naadloos in stukken; marge
+     `CLARITY_PAD`). Negatieve kant zwakker (0,4) — sterker gaf vlekkerige blur.
+   - *Levendigheid/Verzadiging*: verzadiging per pixel, levendigheid vooral voor weinig
+     verzadigde kleuren.
+   Sterktes gekozen met contactsheets (−100/0/+100 per regelaar) op DSC08453 en DSC08457.
+   Alles op OpenCV i.p.v. numpy over (H,W,3): met alles aan ~140 ms, standaard ~60 ms.
 7. **Preview** in twee stappen: zware stap (`positive_index`: dichtheid → LUT-index, incl.
-   kleurruisfilter) en lichte stap (`preview_positive`: LUT + verzadiging, ~45 ms).
+   kleurruisfilter) en lichte stap (`preview_positive`: LUT + helderheid/verzadiging).
+   `render_positive_region(..., bounds=crop)` bij de 1:1-weergave: de filtermarge blijft
+   binnen de uitsnede, zoals bij de export.
    Export gebruikt de exacte float-weg (`render_positive`) in stroken van 256 rijen met
-   `NR_PAD` marge (geen naden). De 1:1-weergave gebruikt de snelle LUT-weg (`fast=True`,
+   `positive_pad(s)` marge (geen naden); met Helderheid aan grotere stroken (4× marge).
+   Exporttijd per foto ~10 s standaard, ~15 s met alle regelaars aan. De 1:1-weergave gebruikt de snelle LUT-weg (`fast=True`,
    ≤1/255 afwijking).
 8. **Auto-crop** (`auto_crop`): mediaanprofielen van log-beeld, per kant de **sterkste rand**
    (meestal houder) + marge 1,5%. Bewust simpel: ingewikkeldere "vind de binnenste
@@ -116,6 +137,10 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   foto (~2–3 s, ~300 MB, vrijgegeven bij volgende foto) en rendert alleen het zichtbare stuk
   in een worker (`_render_detail`). Bij bewerken op 100% wordt alleen het zichtbare stuk
   vernieuwd (~100–160 ms).
+- Zijpaneel (scrollbaar, inklapbare secties): Filmbasis, Uitsnede, **Basis** (Witbalans /
+  Toon / Aanwezigheid, zoals Lightroom), **Tooncurve** (RGB/R/G/B-knoppen, histogram van het
+  positief erachter; klik = punt, slepen, dubbelklik/rechtsklik = verwijderen), Detail
+  (kleurruis). Dubbelklik op schuif of naam = terug naar 0. Curve-editor: `ui/curve_widget.py`.
 - **Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z**: per foto een eigen geschiedenis van `EditSettings`-
   snapshots; sleep-/schuifbewegingen worden samengevoegd tot één stap.
 - PageUp/PageDown = vorige/volgende, P = pipet, Esc = pipet uit, Ctrl+E = exporteren.
@@ -137,6 +162,8 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 ## Status en mogelijke volgende stappen
 
 Klaar: import, editor (negatief/positief, pipet, auto-crop + handmatig, draaien), tooncurve,
+Lightroom-regelaars (temp/tint, hooglichten/schaduwen/wit/zwart, helderheid, levendigheid),
+puntcurves RGB + per kanaal,
 verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
 bij overbelichting.
 
@@ -146,5 +173,7 @@ Nog niet gedaan / ideeën (niet toegezegd, eerst met de gebruiker afstemmen):
 - .exe bouwen met PyInstaller (rawpy/OpenCV/PySide6 meenemen; testen op schone machine).
 - Stacken: meerdere opnames van hetzelfde frame uitlijnen (`cv2.phaseCorrelate` werkte
   prima, rest-fout ~0,1 px) en middelen → ruis /√N, korrel blijft. Besproken, niet gebouwd.
+- Voorgesteld na de Lightroom-regelaars (nog niet gevraagd): HSL-paneel (per kleur),
+  verscherpen, curve-presets, lokale (adaptieve) Hooglichten/Schaduwen.
 - Fijne rotatie / rechtzetten van scheve scans; instellingen kopiëren naar andere foto's;
   zwart-witmodus; EXIF/ICC-profiel in export.

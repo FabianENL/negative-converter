@@ -45,8 +45,9 @@ def export_photo(path: str, settings: proc.EditSettings, out_dir: str, formats,
     full = proc.apply_crop(proc.rotated(load_full(path), s.rotation), s.crop)
     out = np.empty(full.shape, np.float32)
     h, w = full.shape[:2]
-    for y in range(0, h, CHUNK_ROWS):
-        y1 = min(h, y + CHUNK_ROWS)
+    rows = max(CHUNK_ROWS, 4 * proc.positive_pad(s))  # grote marge (helderheid): grotere stroken
+    for y in range(0, h, rows):
+        y1 = min(h, y + rows)
         out[y:y1] = proc.render_positive_region(full, 0, y, w, y1, s.film_base, pp, s)
     del full
 

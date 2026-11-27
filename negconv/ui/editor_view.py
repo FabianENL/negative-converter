@@ -9,15 +9,18 @@ from dataclasses import dataclass, fields, replace
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
-    QProgressDialog, QPushButton, QSlider, QSplitter, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
+    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
+import cv2
 import numpy as np
 
 from .. import processing as proc
 from ..imageio import full_size, load_full, load_working
 from .canvas import ImageCanvas
+from .curve_widget import CurveEditor
 from .export_dialog import ExportDialog, ExportThread
 from .workers import TaskRunner
 
@@ -68,38 +71,127 @@ def _render_detail(which: str, full_rot: np.ndarray, region, s: proc.EditSetting
         out = proc.render_negative(sub, s.film_base if show_wb else None, ref=ref)
     else:
         out = proc.render_positive_region(full_rot, ox + x0, oy + y0, ox + x1, oy + y1,
-                                          s.film_base, pp, s, fast=True)
+                                          s.film_base, pp, s, fast=True,
+                                          bounds=(cx0, cy0, cx1, cy1))
     return out, (x0 / cw, y0 / ch, x1 / cw, y1 / ch)
 
 
-class LabeledSlider(QWidget):
-    """Slider met naam en waarde; waarde = int / scale."""
+_SLIDER_STYLE = """
+QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {groove}; }}
+QSlider::handle:horizontal {{ background: #d0d0d0; border: 1px solid #222; width: 10px;
+    margin: -5px 0; border-radius: 5px; }}
+QSlider::handle:horizontal:hover {{ background: #ffffff; }}
+"""
+_GROOVE_PLAIN = "#5a5a5e"
+_GROOVE_TEMP = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f7fd6, stop:0.5 #9a9a9a, stop:1 #e2c13c)"
+_GROOVE_TINT = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4fb85a, stop:0.5 #9a9a9a, stop:1 #c552c0)"
 
-    def __init__(self, name, lo, hi, scale, fmt, on_change, default: float = 0.0):
+
+class LabeledSlider(QWidget):
+    """Slider met naam en waarde; waarde = int / scale. Dubbelklik = standaardwaarde.
+
+    fmt: format-string voor de waarde, of een functie waarde -> tekst.
+    """
+
+    def __init__(self, name, lo, hi, scale, fmt, on_change, default: float = 0.0,
+                 groove: str = _GROOVE_PLAIN):
         super().__init__()
         self.scale, self.fmt = scale, fmt
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(lo, hi)
+        self.slider.setStyleSheet(_SLIDER_STYLE.format(groove=groove))
         self.value_lbl = QLabel()
-        self.value_lbl.setMinimumWidth(48)
+        self.value_lbl.setMinimumWidth(44)
         self.value_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        name_lbl = QLabel(name)
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.addWidget(QLabel(name), 0, 0)
+        grid.setVerticalSpacing(1)
+        grid.addWidget(name_lbl, 0, 0)
         grid.addWidget(self.value_lbl, 0, 1)
         grid.addWidget(self.slider, 1, 0, 1, 2)
         self.slider.valueChanged.connect(lambda v: (self._show(v), on_change(v / scale)))
-        self.slider.mouseDoubleClickEvent = lambda _e: self.slider.setValue(round(default * scale))
+        reset = lambda _e: self.slider.setValue(round(default * scale))  # noqa: E731
+        self.slider.mouseDoubleClickEvent = reset
+        name_lbl.mouseDoubleClickEvent = reset  # zoals Lightroom: dubbelklik op de naam
         self._show(0)
 
     def _show(self, v):
-        self.value_lbl.setText(self.fmt.format(v / self.scale))
+        val = v / self.scale
+        self.value_lbl.setText(self.fmt(val) if callable(self.fmt) else self.fmt.format(val))
 
     def set_value(self, value: float):
         self.slider.blockSignals(True)
         self.slider.setValue(round(value * self.scale))
         self.slider.blockSignals(False)
         self._show(self.slider.value())
+
+
+def _int_fmt(v: float) -> str:
+    """-1..1 tonen als -100..+100, zoals Lightroom."""
+    n = round(v * 100)
+    return f"{n:+d}" if n else "0"
+
+
+class Section(QWidget):
+    """Inklapbaar paneel met kop (zoals de panelen in Lightroom)."""
+
+    def __init__(self, title: str, content: QWidget, expanded: bool = True):
+        super().__init__()
+        self.btn = QToolButton()
+        self.btn.setText(title)
+        self.btn.setCheckable(True)
+        self.btn.setChecked(expanded)
+        self.btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn.setStyleSheet("QToolButton { border: none; font-weight: 600; padding: 4px 0; }")
+        self.btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.content = content
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setStyleSheet("color: #444;")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        lay.addWidget(line)
+        lay.addWidget(self.btn)
+        lay.addWidget(content)
+        self.btn.toggled.connect(self._toggle)
+        self._toggle(expanded)
+
+    def _toggle(self, on):
+        self.btn.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        self.content.setVisible(on)
+
+
+def _subhead(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setStyleSheet("color: #8a8a8a; font-size: 11px; padding-top: 6px;")
+    return lbl
+
+
+# (attribuut, naam, groefkleur, tooltip) — volgorde zoals het Basis-paneel van Lightroom
+BASIC_SLIDERS = {
+    "Witbalans": [
+        ("temperature", "Temperatuur", _GROOVE_TEMP, "Links koeler (blauw), rechts warmer (geel)."),
+        ("tint", "Tint", _GROOVE_TINT, "Links groener, rechts magenta."),
+    ],
+    "Toon": [
+        ("exposure", "Belichting", _GROOVE_PLAIN, "In stops, zoals langer/korter afdrukken."),
+        ("contrast", "Contrast", _GROOVE_PLAIN, ""),
+        ("highlights", "Hooglichten", _GROOVE_PLAIN, "Lichte tonen (rond 2/3) lichter/donkerder."),
+        ("shadows", "Schaduwen", _GROOVE_PLAIN, "Donkere tonen (rond 1/3) ophalen of verdiepen."),
+        ("whites", "Witte kleuren", _GROOVE_PLAIN, "Het witpunt: rechts feller (kan afkappen)."),
+        ("blacks", "Zwarte kleuren", _GROOVE_PLAIN, "Het zwartpunt: links dieper zwart."),
+    ],
+    "Aanwezigheid": [
+        ("clarity", "Helderheid", _GROOVE_PLAIN,
+         "Lokaal contrast in de middentonen. Links zachter."),
+        ("vibrance", "Levendigheid", _GROOVE_PLAIN,
+         "Verzadiging vooral van weinig verzadigde kleuren; sterke kleuren blijven."),
+        ("saturation", "Verzadiging", _GROOVE_PLAIN, "Alle kleuren evenveel."),
+    ],
+}
+BASIC_ATTRS = [a for group in BASIC_SLIDERS.values() for a, *_ in group]
 
 
 class EditorView(QWidget):
@@ -147,6 +239,12 @@ class EditorView(QWidget):
         self._chroma_timer.setSingleShot(True)
         self._chroma_timer.setInterval(300)
         self._chroma_timer.timeout.connect(self._recompute_positive)
+
+        self._tone_timer = QTimer(self)
+        self._tone_timer.setSingleShot(True)
+        self._tone_timer.setInterval(0)
+        self._tone_timer.timeout.connect(self._apply_tone)
+        self._curve_snapshot = None
 
         self._build_ui()
 
@@ -203,8 +301,9 @@ class EditorView(QWidget):
         side = QVBoxLayout()
         side.setSpacing(10)
 
-        g = QGroupBox("Filmbasis / witbalans")
+        g = QWidget()
         gl = QVBoxLayout(g)
+        gl.setContentsMargins(0, 0, 0, 0)
         self.pick_btn = QPushButton("Pipet: klik op de filmbasis")
         self.pick_btn.setCheckable(True)
         self.pick_btn.toggled.connect(self._on_pick_toggled)
@@ -230,10 +329,11 @@ class EditorView(QWidget):
         gl.addWidget(auto_base_btn)
         gl.addWidget(apply_all_btn)
         gl.addWidget(self.show_wb_chk)
-        side.addWidget(g)
+        side.addWidget(Section("Filmbasis (negatief)", g))
 
-        g = QGroupBox("Uitsnede")
+        g = QWidget()
         gl = QGridLayout(g)
+        gl.setContentsMargins(0, 0, 0, 0)
         autocrop_btn = QPushButton("Auto crop")
         autocrop_btn.clicked.connect(self._auto_crop)
         full_btn = QPushButton("Hele beeld")
@@ -254,30 +354,90 @@ class EditorView(QWidget):
         gl.addWidget(rotr_btn, 1, 1)
         gl.addWidget(rot_all_btn, 2, 0, 1, 2)
         gl.addWidget(hint, 3, 0, 1, 2)
-        side.addWidget(g)
+        side.addWidget(Section("Uitsnede", g))
 
-        g = QGroupBox("Positief")
-        gl = QVBoxLayout(g)
-        self.auto_bal_chk = QCheckBox("Automatische kleurbalans")
-        self.auto_bal_chk.setToolTip("Bepaalt het witpunt per kleurkanaal (compenseert de kleurlagen van de film).")
-        self.auto_bal_chk.toggled.connect(self._on_auto_balance)
-        self.exposure_sl = LabeledSlider("Belichting", -300, 300, 100, "{:+.2f}", self._on_exposure)
-        self.contrast_sl = LabeledSlider("Contrast", -100, 100, 100, "{:+.2f}", self._on_contrast)
-        self.saturation_sl = LabeledSlider("Verzadiging", -100, 100, 100, "{:+.2f}",
-                                           self._on_saturation)
+        # Basis (Lightroom-stijl)
+        basic = QWidget()
+        bl = QVBoxLayout(basic)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(5)
+        self.sliders: dict[str, LabeledSlider] = {}
+        for group, items in BASIC_SLIDERS.items():
+            bl.addWidget(_subhead(group))
+            if group == "Witbalans":
+                self.auto_bal_chk = QCheckBox("Automatische kleurbalans")
+                self.auto_bal_chk.setToolTip("Bepaalt het witpunt per kleurkanaal "
+                                             "(compenseert de kleurlagen van de film).")
+                self.auto_bal_chk.toggled.connect(self._on_auto_balance)
+                bl.addWidget(self.auto_bal_chk)
+            for attr, name, groove, tip in items:
+                if attr == "exposure":
+                    sl = LabeledSlider(name, -300, 300, 100, "{:+.2f}",
+                                       lambda v, a=attr: self._on_slider(a, v), groove=groove)
+                else:
+                    sl = LabeledSlider(name, -100, 100, 100, _int_fmt,
+                                       lambda v, a=attr: self._on_slider(a, v), groove=groove)
+                sl.setToolTip((tip + "\n" if tip else "") + "Dubbelklik = terug naar 0.")
+                self.sliders[attr] = sl
+                bl.addWidget(sl)
+        reset_btn = QPushButton("Basis resetten")
+        reset_btn.clicked.connect(self._reset_tone)
+        bl.addSpacing(4)
+        bl.addWidget(reset_btn)
+        side.addWidget(Section("Basis", basic))
+
+        # Tooncurve
+        curve_w = QWidget()
+        cl = QVBoxLayout(curve_w)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(5)
+        ch_row = QHBoxLayout()
+        ch_row.setSpacing(3)
+        self.curve_group = QButtonGroup(self)
+        for i, (attr, label, color) in enumerate([
+                ("curve_rgb", "RGB", "#ddd"), ("curve_r", "R", "#eb5555"),
+                ("curve_g", "G", "#5ac864"), ("curve_b", "B", "#5f8cf0")]):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(i == 0)
+            btn.setStyleSheet(f"QPushButton {{ color: {color}; font-weight: 600; padding: 3px 0; }}"
+                              "QPushButton:checked { background: #5a5a60; }")
+            btn.setProperty("curve_attr", attr)
+            self.curve_group.addButton(btn, i)
+            ch_row.addWidget(btn)
+        self.curve_group.idClicked.connect(self._on_curve_channel)
+        self.curve_editor = CurveEditor()
+        self.curve_editor.dragStarted.connect(self._on_curve_drag_started)
+        self.curve_editor.curveChanging.connect(self._on_curve_changing)
+        self.curve_editor.curveEdited.connect(self._on_curve_edited)
+        curve_hint = QLabel("Klik op de curve = punt toevoegen, slepen = aanpassen, "
+                            "dubbelklik of rechtsklik op een punt = verwijderen.")
+        curve_hint.setWordWrap(True)
+        curve_hint.setStyleSheet("color: #9a9a9a;")
+        crow = QHBoxLayout()
+        reset_ch_btn = QPushButton("Kanaal resetten")
+        reset_ch_btn.clicked.connect(lambda: self._reset_curves(only_current=True))
+        reset_all_btn = QPushButton("Alle curves")
+        reset_all_btn.setToolTip("Alle vier de curves terug naar recht.")
+        reset_all_btn.clicked.connect(lambda: self._reset_curves(only_current=False))
+        crow.addWidget(reset_ch_btn)
+        crow.addWidget(reset_all_btn)
+        cl.addLayout(ch_row)
+        cl.addWidget(self.curve_editor)
+        cl.addWidget(curve_hint)
+        cl.addLayout(crow)
+        side.addWidget(Section("Tooncurve", curve_w))
+
+        # Detail
+        detail = QWidget()
+        dl = QVBoxLayout(detail)
+        dl.setContentsMargins(0, 0, 0, 0)
         self.chroma_sl = LabeledSlider("Kleurruis verminderen", 0, 100, 100, "{:.2f}",
                                        self._on_chroma_nr, default=proc.EditSettings.chroma_nr)
         self.chroma_sl.setToolTip("Haalt gekleurde sensorruis weg; de filmkorrel (helderheid) "
                                   "blijft. Beoordelen op 100% (dubbelklik in het beeld).")
-        reset_btn = QPushButton("Reset")
-        reset_btn.clicked.connect(self._reset_tone)
-        gl.addWidget(self.auto_bal_chk)
-        gl.addWidget(self.exposure_sl)
-        gl.addWidget(self.contrast_sl)
-        gl.addWidget(self.saturation_sl)
-        gl.addWidget(self.chroma_sl)
-        gl.addWidget(reset_btn)
-        side.addWidget(g)
+        dl.addWidget(self.chroma_sl)
+        side.addWidget(Section("Detail", detail))
 
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
@@ -287,11 +447,19 @@ class EditorView(QWidget):
 
         side_w = QWidget()
         side_w.setLayout(side)
-        side_w.setFixedWidth(270)
+        side.setContentsMargins(0, 0, 6, 0)
+        side_w.setFixedWidth(290)  # vaste breedte: lange teksten breken af i.p.v. weg te vallen
+        side_scroll = QScrollArea()
+        side_scroll.setWidget(side_w)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        side_scroll.setFixedWidth(290 + side_scroll.verticalScrollBar().sizeHint().width() + 2)
 
         body = QHBoxLayout()
         body.addWidget(splitter, 1)
-        body.addWidget(side_w)
+        body.addWidget(side_scroll)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 10)
@@ -511,10 +679,10 @@ class EditorView(QWidget):
         self.auto_bal_chk.blockSignals(True)
         self.auto_bal_chk.setChecked(s.auto_balance)
         self.auto_bal_chk.blockSignals(False)
-        self.exposure_sl.set_value(s.exposure)
-        self.contrast_sl.set_value(s.contrast)
-        self.saturation_sl.set_value(s.saturation)
+        for attr, sl in self.sliders.items():
+            sl.set_value(getattr(s, attr))
         self.chroma_sl.set_value(s.chroma_nr)
+        self.curve_editor.set_curves({c: getattr(s, c) for c in proc.CURVE_CHANNELS})
         self._update_swatch()
 
     def _update_swatch(self):
@@ -546,7 +714,12 @@ class EditorView(QWidget):
     def _apply_tone(self):
         if self._pos_idx is None:
             return
-        self.pos_canvas.set_image(proc.preview_positive(self._pos_idx, self._pos_stops, self.s))
+        out = proc.preview_positive(self._pos_idx, self._pos_stops, self.s,
+                                    self.pos_canvas.full_scale())
+        self.pos_canvas.set_image(out)
+        sub = np.ascontiguousarray(out[::3, ::3])
+        self.curve_editor.set_histogram(
+            [cv2.calcHist([sub], [c], None, [256], [0, 256]).ravel() for c in range(3)])
 
     # ================================================================== acties
     def _on_pick_toggled(self, on):
@@ -701,14 +874,9 @@ class EditorView(QWidget):
         self.s.auto_balance = on
         self._recompute_positive()
 
-    def _on_exposure(self, v):
-        self._push_undo("exposure")
-        self.s.exposure = v
-        self._apply_tone()
-
-    def _on_contrast(self, v):
-        self._push_undo("contrast")
-        self.s.contrast = v
+    def _on_slider(self, attr: str, v: float):
+        self._push_undo(attr)
+        setattr(self.s, attr, v)
         self._apply_tone()
 
     def _on_chroma_nr(self, v):
@@ -717,18 +885,42 @@ class EditorView(QWidget):
         self.pos_canvas.content_changed()
         self._chroma_timer.start()
 
-    def _on_saturation(self, v):
-        self._push_undo("saturation")
-        self.s.saturation = v
-        self._apply_tone()
-
     def _reset_tone(self):
         self._push_undo()
         s = self.s
-        s.exposure = 0.0
-        s.contrast = 0.0
-        s.saturation = 0.0
-        s.chroma_nr = proc.EditSettings.chroma_nr
+        for attr in BASIC_ATTRS:
+            setattr(s, attr, getattr(proc.EditSettings, attr))
         s.auto_balance = True
         self._sync_controls()
         self._recompute_positive()
+
+    # ------------------------------------------------------------------ tooncurve
+    def _on_curve_channel(self, i: int):
+        self.curve_editor.set_channel(self.curve_group.button(i).property("curve_attr"))
+
+    def _on_curve_drag_started(self):
+        self._curve_snapshot = replace(self.s) if self._rot_img is not None else None
+
+    def _on_curve_changing(self, attr, pts):
+        if self._rot_img is None:
+            return
+        setattr(self.s, attr, tuple(pts))
+        self._tone_timer.start()  # samenvoegen: hooguit één render per event-ronde
+
+    def _on_curve_edited(self, attr, pts):
+        self._on_curve_changing(attr, pts)
+        snap, self._curve_snapshot = self._curve_snapshot, None
+        if snap is not None and getattr(snap, attr) != getattr(self.s, attr):
+            self._push_undo(snapshot=snap)
+
+    def _reset_curves(self, only_current: bool):
+        if self._rot_img is None:
+            return
+        attrs = [self.curve_editor.channel] if only_current else list(proc.CURVE_CHANNELS)
+        if all(getattr(self.s, a) == proc.IDENTITY_CURVE for a in attrs):
+            return
+        self._push_undo()
+        for a in attrs:
+            setattr(self.s, a, proc.IDENTITY_CURVE)
+        self._sync_controls()
+        self._apply_tone()
