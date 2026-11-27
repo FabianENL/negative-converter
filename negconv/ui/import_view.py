@@ -25,6 +25,7 @@ def _file_filter() -> str:
 
 class ImportView(QWidget):
     startRequested = Signal(int)
+    liveRequested = Signal(str)  # map
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -41,6 +42,13 @@ class ImportView(QWidget):
 
         add_btn = QPushButton("Foto's toevoegen…")
         add_dir_btn = QPushButton("Map toevoegen…")
+        live_btn = QPushButton("●  Live mode…")
+        live_btn.setStyleSheet("color: #e0a030; font-weight: 600;")
+        live_btn.setToolTip("Kies een map: elke nieuwe foto die daarin verschijnt (bv. vanuit de "
+                            "camera-software) komt in de wachtrij van de editor.\n"
+                            "Na exporteren gaat een foto uit de wachtrij. Bij RAW+JPG wordt alleen "
+                            "de RAW gebruikt.")
+        live_btn.clicked.connect(self._choose_live)
         self.remove_btn = QPushButton("Verwijder selectie")
         self.clear_btn = QPushButton("Alles wissen")
         add_btn.clicked.connect(self._choose_files)
@@ -52,6 +60,7 @@ class ImportView(QWidget):
         for b in (add_btn, add_dir_btn, self.remove_btn, self.clear_btn):
             bar.addWidget(b)
         bar.addStretch()
+        bar.addWidget(live_btn)
 
         self.list = QListWidget()
         self.list.setViewMode(QListWidget.ViewMode.IconMode)
@@ -124,6 +133,12 @@ class ImportView(QWidget):
         if d:
             self._last_dir = d
             self.add_paths([d])
+
+    def _choose_live(self):
+        d = QFileDialog.getExistingDirectory(self, "Map kiezen voor live mode", self._last_dir)
+        if d:
+            self._last_dir = d
+            self.liveRequested.emit(os.path.normpath(d))
 
     def _remove_selected(self):
         for item in self.list.selectedItems():

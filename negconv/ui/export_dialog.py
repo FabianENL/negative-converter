@@ -124,6 +124,7 @@ def _wrap(layout) -> QWidget:
 class ExportThread(QThread):
     progress = Signal(int, str)      # aantal klaar, naam van de volgende
     failed = Signal(str, str)        # bestand, fout
+    exported = Signal(str)           # volledig pad van een gelukte foto
     finished_all = Signal(int, bool)  # aantal gelukt, geannuleerd
 
     def __init__(self, photos, out_dir, formats, quality, parent=None):
@@ -145,6 +146,7 @@ class ExportThread(QThread):
             try:
                 export_photo(path, settings, self.out_dir, self.formats, self.quality)
                 done += 1
+                self.exported.emit(path)
             except Exception as e:  # noqa: BLE001
                 traceback.print_exc()
                 self.failed.emit(os.path.basename(path), str(e))

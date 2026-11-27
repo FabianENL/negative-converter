@@ -48,6 +48,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe main.py              # of: main.py test_scans  (map direct importeren)
 .\.venv\Scripts\python.exe tests\test_processing.py   # synthetisch negatief, geen scans nodig
+.\.venv\Scripts\python.exe tests\test_live.py         # live mode: map-detectie met nep-tijd
 ```
 
 UI headless testen: `QT_QPA_PLATFORM=offscreen` (screenshots via `win.grab()`; tekst wordt
@@ -61,6 +62,7 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 | `main.py` | Start, donker Fusion-thema, `QSettings`-organisatie |
 | `negconv/imageio.py` | RAW/bitmap inlezen, thumbnails, `full_size()` |
 | `negconv/processing.py` | Alle beeldverwerking (pure numpy/OpenCV, geen Qt) + `EditSettings` |
+| `negconv/live.py` | Live mode zonder Qt: nieuwe bestanden in een map herkennen (`LiveFolder.scan`) |
 | `negconv/export.py` | Export op volle resolutie (JPG 8-bit / TIFF 16-bit) |
 | `negconv/ui/main_window.py` | Stack import ↔ editor; bewaart `EditSettings` per pad (alleen in geheugen) |
 | `negconv/ui/import_view.py` | Importscherm met thumbnails (achtergrondthreads) |
@@ -68,6 +70,7 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 | `negconv/ui/curve_widget.py` | Tooncurve-editor (punten slepen, histogram, RGB/R/G/B) |
 | `negconv/ui/canvas.py` | Beeldweergave: crop-kader slepen, pipet, zoom/pan, 1:1-detailoverlay |
 | `negconv/ui/export_dialog.py` | Exportdialoog + `ExportThread` |
+| `negconv/ui/live_watcher.py` | Qt-schil om `LiveFolder`: scannen (500 ms + QFileSystemWatcher) → signals |
 | `negconv/ui/workers.py` | `TaskRunner` (QThreadPool → signals) |
 
 ## Beeldpijplijn en bewuste keuzes
@@ -156,6 +159,37 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   `<bronmap>/positief`, keuzes onthouden via `QSettings`. Bestaande bestanden worden
   overschreven.
 
+## Live mode
+
+Knop "●  Live mode…" op het importscherm → map kiezen → editor zonder foto's ("Wachten op
+nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto's in de map.
+- Alleen de map zelf (niet submappen → exportmap `positief` telt niet). Wat er al stond bij
+  het starten wordt genegeerd.
+- Een bestand telt pas als het ≥1 s onveranderd is (grootte + mtime) en te openen is
+  (camera-software schrijft in stukjes / houdt het bestand op slot).
+- **RAW+JPG met dezelfde naam → alleen de RAW.** Een JPG wacht 4 s (`JPG_GRACE_S`) of er een
+  RAW bijkomt; komt de RAW later alsnog, dan vervangt die de JPG in de wachtrij (`replace`).
+- Nieuwe foto's achteraan in de wachtrij; de editor springt niet weg van de huidige foto
+  (alleen de eerste in een lege wachtrij wordt direct getoond).
+- **Geslaagd geëxporteerd → uit de wachtrij** (`ExportThread.exported`), zonder pop-up
+  (alleen bij fouten/annuleren). Exportbestanden worden aan de watcher doorgegeven
+  (`exportTargets`) zodat export ín de live-map niet als nieuwe foto terugkomt.
+- **Verwijderen** (knop in de bovenbalk, alleen in live mode, of Delete): wist níet, maar
+  verplaatst de huidige foto + bestanden met dezelfde naam (JPG bij de RAW) naar
+  `<livemap>/prullenbak` (`live.move_to_trash`; bij dubbele naam "X (2).ARW") en haalt hem uit
+  de wachtrij. Geen bevestiging nodig (terug te zetten).
+- **Verwijderen ongedaan maken** (knop, of Ctrl+Z): bestanden terug (`restore_from_trash`,
+  overschrijft nooit), foto op zijn oude plek in de wachtrij, mét bewerkingen, undo-
+  geschiedenis en al geladen werkbeeld (`_trash_stack`). Ctrl+Z volgt de echte volgorde via
+  een volgnummer (`_action_seq` / `_last_edit_seq`): was verwijderen recenter dan de laatste
+  bewerking → terugzetten; anders eerst de bewerking. Heeft de huidige foto niets meer om
+  ongedaan te maken, dan gaat Ctrl+Z verder met verwijderingen.
+  Valkuil: de achtergrondlader kan falen als je een foto verwijdert terwijl hij laadt; die
+  laadfout (`_errors`) wordt bij terugzetten gewist.
+- Terug naar import = live mode stoppen (vraagt bevestiging als de wachtrij niet leeg is).
+- Getest: `tests/test_live.py` (logica) en end-to-end met echte ARW's (kopiëren in een
+  tijdelijke map, export, lege wachtrij, nieuwe foto daarna).
+
 ## Valkuilen die al eens misgingen
 
 - rawpy: twee keer `postprocess()` op hetzelfde object terwijl er een view op
@@ -179,7 +213,7 @@ Klaar: import, editor (negatief/positief, pipet, auto-crop + handmatig, draaien)
 Lightroom-regelaars (temp/tint, hooglichten/schaduwen/wit/zwart, helderheid, levendigheid),
 puntcurves RGB + per kanaal,
 verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
-bij overbelichting.
+bij overbelichting, live mode (map volgen, wachtrij, RAW boven JPG).
 
 Nog niet gedaan / ideeën (niet toegezegd, eerst met de gebruiker afstemmen):
 - **Bewerkingen worden niet opgeslagen** tussen sessies (alleen in geheugen). Sidecar-bestand

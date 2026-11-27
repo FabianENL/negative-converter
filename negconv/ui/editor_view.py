@@ -21,6 +21,8 @@ from .. import processing as proc
 from ..imageio import full_size, load_full, load_working
 from .canvas import ImageCanvas
 from .curve_widget import CurveEditor
+from ..export import output_paths
+from ..live import move_to_trash, restore_from_trash
 from .export_dialog import ExportDialog, ExportThread
 from .workers import TaskRunner
 
@@ -295,6 +297,7 @@ BASIC_ATTRS = [a for group in BASIC_SLIDERS.values() for a, *_ in group]
 
 class EditorView(QWidget):
     backRequested = Signal()
+    exportTargets = Signal(list)  # bestanden die de export gaat schrijven (live mode negeert ze)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -360,6 +363,10 @@ class EditorView(QWidget):
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_lbl.setStyleSheet("font-weight: 600;")
         self.title_lbl.setMinimumWidth(260)
+        self.live_lbl = QLabel()
+        self.live_lbl.setStyleSheet("color: #e0a030; font-weight: 600; padding: 0 8px;")
+        self.live_lbl.hide()
+        self.live_folder: str | None = None
         self.undo_btn = QPushButton("↶  Ongedaan maken")
         self.redo_btn = QPushButton("↷  Opnieuw")
         self.undo_btn.setToolTip("Ctrl+Z")
@@ -370,11 +377,28 @@ class EditorView(QWidget):
         top.addWidget(back_btn)
         top.addWidget(self.undo_btn)
         top.addWidget(self.redo_btn)
+        top.addWidget(self.live_lbl)
         top.addStretch()
         top.addWidget(self.prev_btn)
         top.addWidget(self.title_lbl)
         top.addWidget(self.next_btn)
         top.addStretch()
+        self.trash_btn = QPushButton("Verwijderen")
+        self.trash_btn.setToolTip("Live mode: huidige foto naar de submap 'prullenbak' verplaatsen "
+                                  "en uit de wachtrij halen (Delete).\nEr wordt niets echt gewist.")
+        self.trash_btn.clicked.connect(self._live_delete)
+        self.trash_btn.hide()
+        top.addWidget(self.trash_btn)
+        self.untrash_btn = QPushButton("Verwijderen ongedaan maken")
+        self.untrash_btn.setToolTip("Laatst verwijderde foto terugzetten uit de prullenbak, op zijn "
+                                    "oude plek in de wachtrij (ook met Ctrl+Z).")
+        self.untrash_btn.clicked.connect(self._undo_delete)
+        self.untrash_btn.hide()
+        top.addWidget(self.untrash_btn)
+        # verwijderde foto's (live mode): {photo, moved, index, undo, redo, seq}
+        self._trash_stack: list[dict] = []
+        self._action_seq = 0
+        self._last_edit_seq = 0
         self.export_btn = QPushButton("Exporteren…")
         self.export_btn.setToolTip("Ctrl+E")
         self.export_btn.setStyleSheet("font-weight: 600; padding: 4px 14px;")
@@ -549,6 +573,7 @@ class EditorView(QWidget):
         side.setContentsMargins(0, 0, 6, 0)
         side_w.setFixedWidth(290)  # vaste breedte: lange teksten breken af i.p.v. weg te vallen
         side_scroll = QScrollArea()
+        self.side_scroll = side_scroll
         side_scroll.setWidget(side_w)
         side_scroll.setWidgetResizable(True)
         side_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -570,6 +595,7 @@ class EditorView(QWidget):
         QShortcut(QKeySequence("P"), self, self.pick_btn.toggle)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, lambda: self.pick_btn.setChecked(False))
         QShortcut(QKeySequence("Ctrl+E"), self, self._export)
+        QShortcut(QKeySequence(Qt.Key.Key_Delete), self, self._live_delete)
         QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
         QShortcut(QKeySequence("Ctrl+Y"), self, self.redo)
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
@@ -584,6 +610,8 @@ class EditorView(QWidget):
         samengevoegd tot één stap.
         """
         photo = photo or self.photos[self.index]
+        self._action_seq += 1  # volgorde t.o.v. verwijderen (Ctrl+Z doet het laatste eerst)
+        self._last_edit_seq = self._action_seq
         now = time.monotonic()
         last_path, last_kind, last_t = self._last_change
         if kind and (last_path, last_kind) == (photo.path, kind) and now - last_t < MERGE_SECONDS:
@@ -597,6 +625,14 @@ class EditorView(QWidget):
         self._update_undo_buttons()
 
     def undo(self):
+        """Ctrl+Z: het laatste eerst. Was verwijderen (live mode) recenter dan de laatste
+        bewerking, of heeft de huidige foto niets meer om ongedaan te maken, dan komt de
+        laatst verwijderde foto terug."""
+        trash = self._trash_stack
+        can_edit_undo = bool(self.photos) and bool(self._undo.get(self._current_path()))
+        if trash and (trash[-1]["seq"] > self._last_edit_seq or not can_edit_undo):
+            self._undo_delete()
+            return
         self._step(self._undo, self._redo)
 
     def redo(self):
@@ -623,8 +659,9 @@ class EditorView(QWidget):
 
     def _update_undo_buttons(self):
         path = self._current_path()
-        self.undo_btn.setEnabled(bool(self._undo.get(path)))
+        self.undo_btn.setEnabled(bool(self._undo.get(path)) or bool(self._trash_stack))
         self.redo_btn.setEnabled(bool(self._redo.get(path)))
+        self.untrash_btn.setEnabled(bool(self._trash_stack))
 
     # ================================================================== navigatie
     def set_photos(self, photos: list[Photo], index: int = 0):
@@ -644,9 +681,10 @@ class EditorView(QWidget):
             self._full = None  # geheugen vrijgeven (~300 MB per foto)
         self.status_lbl.clear()
         photo = self.photos[i]
-        self.title_lbl.setText(f"{os.path.basename(photo.path)}   ({i + 1} / {len(self.photos)})")
-        self.prev_btn.setEnabled(i > 0)
-        self.next_btn.setEnabled(i < len(self.photos) - 1)
+        self.side_scroll.setEnabled(True)
+        self.export_btn.setEnabled(True)
+        self.trash_btn.setEnabled(True)
+        self._update_title()
         self._update_undo_buttons()
 
         if photo.path in self._cache:
@@ -665,9 +703,174 @@ class EditorView(QWidget):
             if 0 <= j < len(self.photos):
                 self._request(self.photos[j].path)
 
+    def _update_title(self):
+        n = len(self.photos)
+        self.prev_btn.setEnabled(n > 0 and self.index > 0)
+        self.next_btn.setEnabled(n > 0 and self.index < n - 1)
+        if not n:
+            self.title_lbl.setText("Wachtrij is leeg" if self.live_folder else "")
+            return
+        name = os.path.basename(self.photos[self.index].path)
+        queue = " in wachtrij" if self.live_folder else ""
+        self.title_lbl.setText(f"{name}   ({self.index + 1} / {n}{queue})")
+
     def _go_back(self):
         self.pick_btn.setChecked(False)
+        if self.live_folder and self.photos:
+            n = len(self.photos)
+            what = "staat nog 1 foto" if n == 1 else f"staan nog {n} foto's"
+            answer = QMessageBox.question(
+                self, "Live mode stoppen",
+                f"Live mode stoppen?\n\nEr {what} in de wachtrij die nog niet "
+                f"{'is' if n == 1 else 'zijn'} geëxporteerd.")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.stop_live()
         self.backRequested.emit()
+
+    # ================================================================== live mode
+    def start_live(self, folder: str):
+        """Editor zonder foto's; MainWindow voegt nieuwe foto's toe met live_add()."""
+        self.live_folder = folder
+        self.live_lbl.setText("●  LIVE")
+        self.live_lbl.setToolTip(f"Live mode: nieuwe foto's in {folder} komen in de wachtrij.\n"
+                                 "Na exporteren gaat een foto uit de wachtrij.")
+        self.live_lbl.show()
+        self.trash_btn.show()
+        self.untrash_btn.show()
+        self._trash_stack.clear()
+        self.photos = []
+        self.index = 0
+        self._show_empty()
+
+    def stop_live(self):
+        self.live_folder = None
+        self.live_lbl.hide()
+        self.trash_btn.hide()
+        self.untrash_btn.hide()
+        self._trash_stack.clear()
+        self._update_undo_buttons()
+
+    def _show_empty(self):
+        self.pick_btn.setChecked(False)
+        self._rot_img = None
+        self._pos_idx = None
+        self._full = None
+        self.neg_canvas.set_image(None)
+        self.neg_canvas.set_crop(None)
+        self.pos_canvas.set_image(None)
+        self.neg_canvas.set_placeholder(
+            f"Wachten op nieuwe foto's in\n{self.live_folder}" if self.live_folder else "")
+        self.pos_canvas.set_placeholder("")
+        self.side_scroll.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.trash_btn.setEnabled(False)
+        self._update_title()
+        self._update_undo_buttons()
+
+    def live_add(self, photo: Photo):
+        self.photos.append(photo)
+        if len(self.photos) == 1:
+            self.show_index(0)
+        else:
+            self._update_title()
+            self._request(photo.path)  # alvast laden op de achtergrond
+            self.status_lbl.setText(f"Nieuw in de wachtrij: {os.path.basename(photo.path)} "
+                                    f"({len(self.photos)} in totaal).")
+
+    def live_replace(self, old_path: str, photo: Photo):
+        """De RAW kwam later binnen dan de JPG met dezelfde naam: RAW gebruiken."""
+        for i, p in enumerate(self.photos):
+            if p.path == old_path:
+                self.photos[i] = photo
+                self._forget(old_path)
+                if i == self.index:
+                    self.show_index(i)
+                else:
+                    self._update_title()
+                self.status_lbl.setText(f"RAW gevonden: {os.path.basename(photo.path)} vervangt "
+                                        f"{os.path.basename(old_path)}.")
+                return
+        self.live_add(photo)  # JPG was al geëxporteerd: RAW als nieuwe foto
+
+    def _live_delete(self):
+        """Live mode: huidige foto (+ JPG met dezelfde naam) naar <map>/prullenbak."""
+        if (not self.live_folder or not self.photos
+                or getattr(self, "_export_thread", None) is not None):
+            return
+        path = self._current_path()
+        try:
+            moved = move_to_trash(path, self.live_folder)
+        except OSError as e:  # bv. bestand nog in gebruik door de camera-software
+            QMessageBox.warning(self, "Verwijderen", f"Kon {os.path.basename(path)} niet "
+                                f"verplaatsen naar de prullenbak:\n{e}")
+            return
+        self._action_seq += 1
+        self._trash_stack.append({
+            "photo": self.photos[self.index], "moved": moved, "index": self.index,
+            "undo": self._undo.get(path), "redo": self._redo.get(path), "seq": self._action_seq,
+            "img": self._cache.get(path),  # al geladen werkbeeld: terugzetten is dan direct
+        })
+        self.remove_photos([path])
+        names = ", ".join(os.path.basename(t) for _, t in moved)
+        self.status_lbl.setText(f"Naar prullenbak verplaatst: {names}. "
+                                f"Nog {len(self.photos)} in de wachtrij. (Ctrl+Z = terugzetten)")
+        self._update_undo_buttons()
+
+    def _undo_delete(self):
+        """Laatst verwijderde foto terug uit de prullenbak, op zijn oude plek in de wachtrij,
+        met zijn bewerkingen en ongedaan-maken-geschiedenis."""
+        if not self._trash_stack or getattr(self, "_export_thread", None) is not None:
+            return
+        entry = self._trash_stack[-1]
+        try:
+            restore_from_trash(entry["moved"])
+        except OSError as e:
+            QMessageBox.warning(self, "Verwijderen ongedaan maken",
+                                f"Kon de foto niet terugzetten:\n{e}")
+            return
+        self._trash_stack.pop()
+        photo = entry["photo"]
+        if entry["undo"]:
+            self._undo[photo.path] = entry["undo"]
+        if entry["redo"]:
+            self._redo[photo.path] = entry["redo"]
+        # een laadfout van toen het bestand weg was (achtergrondlader) telt niet meer
+        self._errors.pop(photo.path, None)
+        if entry["img"] is not None:
+            self._cache[photo.path] = entry["img"]
+        self._last_change = (None, None, 0.0)
+        pos = min(entry["index"], len(self.photos))
+        self.photos.insert(pos, photo)
+        self.show_index(pos)
+        names = ", ".join(os.path.basename(o) for o, _ in entry["moved"])
+        self.status_lbl.setText(f"Teruggezet uit de prullenbak: {names}.")
+
+    def _forget(self, path: str):
+        self._cache.pop(path, None)
+        self._undo.pop(path, None)
+        self._redo.pop(path, None)
+        self._errors.pop(path, None)
+
+    def remove_photos(self, paths):
+        """Foto's uit de wachtrij halen (live mode, na exporteren)."""
+        paths = set(paths)
+        if not paths:
+            return
+        cur = self._current_path()
+        before = sum(1 for p in self.photos[:self.index] if p.path in paths)
+        self.photos = [p for p in self.photos if p.path not in paths]
+        for path in paths:
+            self._forget(path)
+        if not self.photos:
+            self.index = 0
+            self._show_empty()
+        elif cur in paths:  # huidige foto weg: de volgende in de wachtrij tonen
+            self.show_index(min(self.index - before, len(self.photos) - 1))
+        else:
+            self.index -= before
+            self._update_title()
+            self._update_undo_buttons()
 
     def _request(self, path):
         if path in self._cache or path in self._pending or path in self._errors:
@@ -926,6 +1129,7 @@ class EditorView(QWidget):
             return
         photos = self.photos if dlg.export_all() else [self.photos[self.index]]
         out_dir = dlg.out_dir()
+        self.exportTargets.emit([t for p in photos for t in output_paths(p.path, out_dir, dlg.formats())])
 
         prog = QProgressDialog("Exporteren…", "Annuleren", 0, len(photos), self)
         prog.setWindowTitle("Exporteren")
@@ -940,6 +1144,8 @@ class EditorView(QWidget):
         thread.progress.connect(lambda i, name: (prog.setValue(i), prog.setLabelText(
             f"Exporteren {i + 1} van {len(photos)}: {name}")))
         thread.failed.connect(lambda name, err: errors.append(f"{name}: {err}"))
+        exported: list[str] = []
+        thread.exported.connect(exported.append)
         prog.canceled.connect(thread.cancel)
         prog.canceled.connect(lambda: prog.setLabelText("Annuleren na de huidige foto…"))
 
@@ -947,6 +1153,16 @@ class EditorView(QWidget):
             prog.close()
             self._export_thread = None
             thread.deleteLater()
+            if self.live_folder:
+                # live mode: geëxporteerde foto's uit de wachtrij; alleen een melding bij fouten
+                self.remove_photos(exported)
+                left = len(self.photos)
+                self.status_lbl.setText(
+                    f"{len(exported)} geëxporteerd naar {out_dir} en uit de wachtrij gehaald. "
+                    f"Nog {left} in de wachtrij." if exported else "Niets geëxporteerd.")
+                if errors or cancelled:
+                    self._show_export_result(done, cancelled, errors, out_dir)
+                return
             self._show_export_result(done, cancelled, errors, out_dir)
 
         thread.finished_all.connect(finished)
