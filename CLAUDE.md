@@ -49,6 +49,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe main.py              # of: main.py test_scans  (map direct importeren)
 .\.venv\Scripts\python.exe tests\test_processing.py   # synthetisch negatief, geen scans nodig
 .\.venv\Scripts\python.exe tests\test_live.py         # live mode: map-detectie met nep-tijd
+.\.venv\Scripts\python.exe tests\test_sidecar.py      # bewerkingen opslaan/laden
 ```
 
 UI headless testen: `QT_QPA_PLATFORM=offscreen` (screenshots via `win.grab()`; tekst wordt
@@ -62,11 +63,13 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 | `main.py` | Start, donker Fusion-thema, `QSettings`-organisatie |
 | `negconv/imageio.py` | RAW/bitmap inlezen, thumbnails, `full_size()` |
 | `negconv/processing.py` | Alle beeldverwerking (pure numpy/OpenCV, geen Qt) + `EditSettings` |
+| `negconv/sidecar.py` | Bewerkingen bewaren: `<foto>.negconv.json` naast de foto (geen Qt) |
 | `negconv/live.py` | Live mode zonder Qt: nieuwe bestanden in een map herkennen (`LiveFolder.scan`) |
 | `negconv/export.py` | Export op volle resolutie (JPG 8-bit / TIFF 16-bit) |
-| `negconv/ui/main_window.py` | Stack import ↔ editor; bewaart `EditSettings` per pad (alleen in geheugen) |
+| `negconv/ui/main_window.py` | Stack import ↔ editor; `EditSettings` per pad, laden/automatisch opslaan (`settings_for`, `save_all`) |
 | `negconv/ui/import_view.py` | Importscherm met thumbnails (achtergrondthreads) |
 | `negconv/ui/editor_view.py` | Bewerkscherm, undo/redo, 1:1-detail, export-flow |
+| `negconv/ui/filmstrip.py` | Filmstrook onderin de editor (negatieven, klik = openen) |
 | `negconv/ui/curve_widget.py` | Tooncurve-editor (punten slepen, histogram, RGB/R/G/B) |
 | `negconv/ui/canvas.py` | Beeldweergave: crop-kader slepen, pipet, zoom/pan, 1:1-detailoverlay |
 | `negconv/ui/export_dialog.py` | Exportdialoog + `ExportThread` |
@@ -176,10 +179,38 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   (`snap._undo_group`): bij álle foto's een stap vastleggen (ook als ze al gelijk waren),
   dan draait één Ctrl+Z vanaf elke foto de actie overal terug. Rechtsklik op de curve zelf
   = punt verwijderen, daarom zit het menu op de kanaalknoppen.
+- **Filmstrook** onder de beelden (`FilmStrip`, import én live): alle foto's als negatief
+  (ingebouwde JPEG uit de RAW, ~0,03 s per stuk; koud van schijf ~0,2 s), gedraaid zoals in
+  de editor; klik = die foto, scrollwiel = horizontaal scrollen, huidige foto oranje omrand
+  en in het midden. Geen toetsenbordfocus (PageUp/PageDown blijven werken). Bijgewerkt via
+  `_sync_strip()` (vanuit `_update_title`, draaien en undo); verborgen bij lege wachtrij.
 - PageUp/PageDown = vorige/volgende, P = pipet, Esc = pipet uit, Ctrl+E = exporteren.
 - Export: huidige of alle foto's, JPG (kwaliteit) en/of TIFF 16-bit, standaardmap
   `<bronmap>/positief`, keuzes onthouden via `QSettings`. Bestaande bestanden worden
   overschreven.
+
+## Bewerkingen bewaren (tussen sessies)
+
+- **Opslagbestand naast de foto** (`negconv/sidecar.py`): `DSC08570.ARW.negconv.json` (volledige
+  naam, dus RAW en JPG met dezelfde naam elk een eigen bestand). JSON met `version` en
+  `settings` (alle `EditSettings`-velden). Gekozen boven een centrale opslag in AppData: reist
+  mee met de map, zoals `.xmp` bij Lightroom/darktable. Foto zelf wordt nooit aangeraakt.
+- **Alleen bewerkte foto's** krijgen een bestand (`is_edited`): uitsnede/filmbasis tellen
+  alleen als ze zelf gekozen zijn (`crop_manual`, `base_source` "picked"/"copied"); alleen
+  bekijken (auto crop + auto filmbasis) geeft geen bestand. Alles terug naar standaard →
+  bestand wordt weggehaald. "Filmbasis → alle foto's" met een automatische filmbasis zet de
+  andere foto's op `"copied"` (anders zou die keuze niet bewaard worden).
+- **Laden**: `MainWindow.settings_for(path)` (geheugen → opslagbestand → standaard).
+  Onbekende sleutels negeren, ontbrekende/kapotte waarden = standaard, kapot bestand = negeren.
+- **Opslaan**: timer elke 1 s (`save_all`) vergelijkt `to_dict(settings)` met wat er op schijf
+  staat — zo hoeft geen enkele plek die iets wijzigt (schuif, undo, op alle foto's…) eraan te
+  denken. Ook bij sluiten en terug naar import. Atomisch (`.tmp` + `os.replace`). Map niet
+  schrijfbaar → één melding per foto in de statusregel.
+- **Undo-geschiedenis wordt níet bewaard**, alleen de eindtoestand.
+- Live mode: "naar prullenbak" neemt het opslagbestand mee (en terugzetten ook). De watcher
+  ziet `.json` niet als foto (alleen ondersteunde extensies).
+- Headless UI-tests met `EditorView` los schrijven niets (opslaan zit in `MainWindow`); tests
+  met `MainWindow` op een kopie in een tijdelijke map draaien, niet op `test_scans/`.
 
 ## Live mode
 
@@ -247,11 +278,10 @@ Lightroom-regelaars (temp/tint, hooglichten/schaduwen/wit/zwart, helderheid, lev
 kleurcorrectie C/M/Y/B (blokjes),
 puntcurves RGB + per kanaal,
 verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
-bij overbelichting, live mode (map volgen, wachtrij, RAW boven JPG).
+bij overbelichting, live mode (map volgen, wachtrij, RAW boven JPG), filmstrook,
+bewerkingen bewaren tussen sessies (opslagbestand naast de foto).
 
 Nog niet gedaan / ideeën (niet toegezegd, eerst met de gebruiker afstemmen):
-- **Bewerkingen worden niet opgeslagen** tussen sessies (alleen in geheugen). Sidecar-bestand
-  of projectbestand is waarschijnlijk de eerstvolgende behoefte.
 - .exe bouwen met PyInstaller (rawpy/OpenCV/PySide6 meenemen; testen op schone machine).
 - Stacken: meerdere opnames van hetzelfde frame uitlijnen (`cv2.phaseCorrelate` werkte
   prima, rest-fout ~0,1 px) en middelen → ruis /√N, korrel blijft. Besproken, niet gebouwd.

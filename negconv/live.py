@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 
 from .imageio import is_raw, is_supported
+from .sidecar import sidecar_path
 
 STABLE_S = 1.0       # bestand moet zo lang onveranderd zijn voordat het geladen wordt
 JPG_GRACE_S = 4.0    # zo lang wachten of er bij een JPG nog een RAW met dezelfde naam komt
@@ -44,6 +45,11 @@ def move_to_trash(path: str, folder: str) -> list[tuple[str, str]]:
             target = _free_name(os.path.join(trash, os.path.basename(f)))
             os.replace(f, target)  # zelfde schijf: direct, geen kopie
             moved.append((f, target))
+            side = sidecar_path(f)  # opgeslagen bewerkingen gaan mee
+            if os.path.isfile(side):
+                side_target = _free_name(sidecar_path(target))
+                os.replace(side, side_target)
+                moved.append((side, side_target))
     return moved
 
 

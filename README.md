@@ -14,6 +14,7 @@ Testen (synthetisch negatief, geen scans nodig):
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_processing.py
+.\.venv\Scripts\python.exe tests\test_sidecar.py
 ```
 
 Achtergrond, ontwerpkeuzes en openstaande punten: zie [CLAUDE.md](CLAUDE.md).
@@ -37,6 +38,10 @@ Achtergrond, ontwerpkeuzes en openstaande punten: zie [CLAUDE.md](CLAUDE.md).
      scherp gerenderd, om korrel en scherpte te beoordelen.
    - `PageUp` / `PageDown`: vorige / volgende foto.
    - `Ctrl+Z`: ongedaan maken, `Ctrl+Y` / `Ctrl+Shift+Z`: opnieuw (per foto).
+   - **Bewerkingen worden automatisch bewaard** in een klein bestand naast de foto
+     (`DSC08570.ARW` → `DSC08570.ARW.negconv.json`). De volgende keer dat je de foto opent,
+     staan je bewerkingen er weer. Alleen bewerkte foto's krijgen zo'n bestand; de foto zelf
+     wordt nooit veranderd. Verplaats je de map, neem die bestanden dan mee.
 
 3. **Exporteren** (`Ctrl+E`) – huidige foto of alle foto's, als JPG (8-bit) en/of TIFF (16-bit),
    op volle resolutie. Standaard naar de submap `positief` naast de originelen.

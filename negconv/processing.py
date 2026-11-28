@@ -18,8 +18,9 @@ FULL_CROP: Crop = (0.0, 0.0, 1.0, 1.0)
 class EditSettings:
     rotation: int = 0                 # aantal keer 90° tegen de klok in (np.rot90 k)
     crop: Crop | None = None          # None = nog automatisch bepalen
+    crop_manual: bool = False         # uitsnede zelf ingesteld (telt als bewerking bij opslaan)
     film_base: tuple[float, float, float] | None = None  # lineaire RGB van de filmbasis
-    base_source: str = "auto"         # "auto" of "picked"
+    base_source: str = "auto"         # "auto", "picked" (pipet) of "copied" (van andere foto)
     auto_balance: bool = True         # per kanaal witpunt bepalen
     exposure: float = 0.0             # stops
     contrast: float = 0.0             # -1..1

@@ -21,6 +21,7 @@ from .. import processing as proc
 from ..imageio import full_size, load_full, load_working
 from .canvas import ImageCanvas
 from .curve_widget import CurveEditor
+from .filmstrip import FilmStrip
 from ..export import output_paths
 from ..live import move_to_trash, restore_from_trash
 from .export_dialog import ExportDialog, ExportThread
@@ -778,8 +779,17 @@ class EditorView(QWidget):
         side_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         side_scroll.setFixedWidth(290 + side_scroll.verticalScrollBar().sizeHint().width() + 2)
 
+        # filmstrook met alle foto's (negatieven) onder de beelden
+        self.strip = FilmStrip()
+        self.strip.photoClicked.connect(self.show_index)
+        self.strip.hide()
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        left.addWidget(splitter, 1)
+        left.addWidget(self.strip)
+
         body = QHBoxLayout()
-        body.addWidget(splitter, 1)
+        body.addLayout(left, 1)
         body.addWidget(side_scroll)
 
         lay = QVBoxLayout(self)
@@ -878,6 +888,7 @@ class EditorView(QWidget):
         self._refresh_negative()
         self._recompute_positive()
         self._update_undo_buttons()
+        self._sync_strip()
         if group is not None:
             what = "Ongedaan gemaakt" if source is self._undo else "Opnieuw gedaan"
             self.status_lbl.setText(f"{what} op {done} foto's.")
@@ -928,7 +939,13 @@ class EditorView(QWidget):
             if 0 <= j < len(self.photos):
                 self._request(self.photos[j].path)
 
+    def _sync_strip(self):
+        """Filmstrook gelijk houden met de foto's (volgorde, draaiing, huidige)."""
+        self.strip.setVisible(bool(self.photos))
+        self.strip.set_photos([(p.path, p.settings.rotation) for p in self.photos], self.index)
+
     def _update_title(self):
+        self._sync_strip()
         n = len(self.photos)
         self.prev_btn.setEnabled(n > 0 and self.index > 0)
         self.next_btn.setEnabled(n > 0 and self.index < n - 1)
@@ -1270,7 +1287,8 @@ class EditorView(QWidget):
             return
         r, g, b = proc.color_to_display(s.film_base)
         self.swatch.setStyleSheet(f"background: rgb({r},{g},{b}); border: 1px solid #888;")
-        src = "gekozen met pipet" if s.base_source == "picked" else "automatisch geschat"
+        src = {"picked": "gekozen met pipet",
+               "copied": "overgenomen van andere foto"}.get(s.base_source, "automatisch geschat")
         self.base_lbl.setText(f"{src}\nRGB {r}, {g}, {b}")
 
     def _refresh_negative(self):
@@ -1338,6 +1356,10 @@ class EditorView(QWidget):
         if s.film_base is None:
             return
         self._apply_to_all(["film_base", "base_source"], "Filmbasis")
+        if s.base_source == "auto":  # bij de andere foto's is hij nu bewust gekozen
+            for p in self.photos:
+                if p.settings is not s:
+                    p.settings.base_source = "copied"
 
     def _on_crop_changing(self, crop):
         if self._rot_img is None:
@@ -1353,18 +1375,20 @@ class EditorView(QWidget):
         snap, self._drag_snapshot = self._drag_snapshot, None
         if snap is not None and snap.crop != self.s.crop:
             self._push_undo(snapshot=snap)
+            self.s.crop_manual = True
 
-    def _set_crop(self, crop):
+    def _set_crop(self, crop, manual: bool = True):
         if self._rot_img is None:
             return
         self._push_undo()
         self.s.crop = tuple(crop)
+        self.s.crop_manual = manual
         self.neg_canvas.set_crop(self.s.crop)
         self._recompute_positive()
 
     def _auto_crop(self):
         if self._rot_img is not None:
-            self._set_crop(proc.auto_crop(self._rot_img))
+            self._set_crop(proc.auto_crop(self._rot_img), manual=False)
 
     def _rotate(self, delta):
         if self._rot_img is None:
@@ -1376,6 +1400,7 @@ class EditorView(QWidget):
         self._update_rot_img()
         self._refresh_negative()
         self._recompute_positive()
+        self._sync_strip()
 
     def _rotate_all_180(self):
         for p in self.photos:
@@ -1389,6 +1414,7 @@ class EditorView(QWidget):
             self._update_rot_img()
             self._refresh_negative()
             self._recompute_positive()
+        self._sync_strip()
         self.status_lbl.setText(f"{len(self.photos)} foto's 180° gedraaid. "
                                 "Ctrl+Z draait de huidige foto terug.")
 
