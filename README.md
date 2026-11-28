@@ -18,6 +18,16 @@ Testen (synthetisch negatief, geen scans nodig):
 .\.venv\Scripts\python.exe tests\test_imageio.py
 ```
 
+### .exe bouwen (Windows)
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\pyinstaller negative_converter.spec --noconfirm
+```
+
+Resultaat: `dist\NegativeConverter\NegativeConverter.exe`. Deel de hele map
+`dist\NegativeConverter` (bijvoorbeeld als zip); de .exe werkt niet los van de map `_internal`.
+
 Achtergrond, ontwerpkeuzes en openstaande punten: zie [CLAUDE.md](CLAUDE.md).
 
 ## Werking

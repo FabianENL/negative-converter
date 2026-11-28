@@ -59,6 +59,28 @@ UI headless testen: `QT_QPA_PLATFORM=offscreen` (screenshots via `win.grab()`; t
 dan als blokjes getoond — geen fonts, geen bug). Zet `PYTHONIOENCODING=utf-8` als je
 tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 
+## De .exe bouwen
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pyinstaller      # eenmalig (niet in requirements.txt)
+.\.venv\Scripts\pyinstaller negative_converter.spec --noconfirm
+.\dist\NegativeConverter\NegativeConverter.exe --selftest test_scans\DSC08587.ARW <uitvoermap>
+```
+
+- Recept: `negative_converter.spec` (staat in git; `*.spec` is uit `.gitignore` gehaald).
+  **Map-versie** (`dist\NegativeConverter\`, ~193 MB): starten gaat direct; één los .exe-bestand
+  zou bij elke start ~200 MB naar een tijdelijke map uitpakken. Delen = de hele map zippen.
+- `console=False`, geen UPX (geeft vaker valse virusmeldingen/kapotte Qt-DLL's).
+- Uitgesloten: ongebruikte Qt-modules (`EXCLUDES`) en losse bestanden die via plugins
+  meekwamen (`DROP`: OpenCV-ffmpeg 39 MB, opengl32sw 20 MB, Qt Quick/QML/PDF): 270 → 193 MB.
+  rawpy (`raw_r.dll`) en OpenCV gaan mee via de standaard-hooks.
+- **`--selftest <foto> <map>`** (`main.selftest`): exporteert de foto (JPG + TIFF, volle
+  resolutie) en opent hem in de editor (schermafbeelding), log in `<map>\selftest.log`
+  (de .exe heeft geen console), exitcode 0 = gelukt. Gecontroleerd: export uit de .exe is
+  **bit voor bit gelijk** aan die uit de broncode (ARW), JPG-invoer werkt, gewone start opent
+  het venster. Nog niet getest op een schone Windows-machine (zonder Python).
+- `QSettings` van de .exe en de broncode zijn dezelfde (zelfde organisatie-/appnaam).
+
 ## Structuur
 
 | Bestand | Inhoud |
@@ -300,10 +322,11 @@ kleurcorrectie C/M/Y/B (blokjes),
 puntcurves RGB + per kanaal,
 verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
 bij overbelichting, live mode (map volgen, wachtrij, RAW boven JPG), filmstrook,
-bewerkingen bewaren tussen sessies (opslagbestand naast de foto).
+bewerkingen bewaren tussen sessies (opslagbestand naast de foto), .exe (PyInstaller).
 
 Nog niet gedaan / ideeën (niet toegezegd, eerst met de gebruiker afstemmen):
-- .exe bouwen met PyInstaller (rawpy/OpenCV/PySide6 meenemen; testen op schone machine).
+- .exe testen op een schone Windows-machine (zonder Python); eventueel een icoon en een
+  installer (bv. Inno Setup) in plaats van een zip.
 - Stacken: meerdere opnames van hetzelfde frame uitlijnen (`cv2.phaseCorrelate` werkte
   prima, rest-fout ~0,1 px) en middelen → ruis /√N, korrel blijft. Besproken, niet gebouwd.
 - Voorgesteld na de Lightroom-regelaars (nog niet gevraagd): HSL-paneel (per kleur),
