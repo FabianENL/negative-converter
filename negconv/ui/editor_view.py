@@ -270,6 +270,118 @@ def _subhead(text: str) -> QLabel:
     return lbl
 
 
+_STEP_NUM_STYLE = ("QLabel {{ background: #2a2a2d; border: 1px solid {border}; border-radius: 3px;"
+                   " font-size: 14px; font-weight: 600; }}")
+_STEP_ARROW_STYLE = ("QToolButton { border: 1px solid #4a4a4e; border-radius: 3px; background: #3a3a3e; }"
+                     "QToolButton:hover { background: #4a4a50; }"
+                     "QToolButton:pressed { background: #5a5a60; }")
+
+
+class _StepNumber(QLabel):
+    """Het getal in een StepBox. Klik = scrollwiel aan/uit (oranje rand), net als het
+    bolletje van een slider; dubbelklik = terug naar 0. Deelt WheelLockSlider.armed, zodat
+    er steeds hooguit één regelaar op het scrollwiel reageert."""
+
+    def __init__(self, box: "StepBox"):
+        super().__init__("0")
+        self.box = box
+        self._wheel_rest = 0.0
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFixedSize(46, 26)
+        self._apply_style(False)
+        if WheelLockSlider._filter is None:
+            WheelLockSlider._filter = _DisarmFilter()
+            QApplication.instance().installEventFilter(WheelLockSlider._filter)
+
+    def _apply_style(self, on: bool):
+        self.setStyleSheet(_STEP_NUM_STYLE.format(border=_HANDLE_ARMED[0] if on else "#555"))
+
+    def set_armed(self, on: bool):
+        cur = WheelLockSlider.armed
+        if on and cur is not None and cur is not self:
+            cur.set_armed(False)
+        if on == (cur is self):
+            return
+        WheelLockSlider.armed = self if on else None
+        self._wheel_rest = 0.0
+        self._apply_style(on)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.set_armed(WheelLockSlider.armed is not self)
+
+    def mouseDoubleClickEvent(self, e):
+        self.set_armed(False)
+        self.box.step(-self.box.value)
+
+    def wheelEvent(self, e):
+        if WheelLockSlider.armed is not self:
+            e.ignore()  # doorgeven: het paneel scrolt gewoon
+            return
+        self.wheel_step(e)
+
+    def wheel_step(self, e):
+        self._wheel_rest += e.angleDelta().y() / 120.0
+        n = int(self._wheel_rest)
+        if n:
+            self._wheel_rest -= n
+            self.box.step(n)
+        e.accept()
+
+    def hideEvent(self, e):
+        self.set_armed(False)
+        super().hideEvent(e)
+
+
+class StepBox(QWidget):
+    """Blokje met naam, ▲, getal en ▼ (zoals de C/M/Y-toetsen van een labscanner).
+    Pijltjes ingedrukt houden = herhalen."""
+
+    def __init__(self, name: str, color: str, lo: int, hi: int, on_change, tip: str = ""):
+        super().__init__()
+        self.lo, self.hi, self.value = lo, hi, 0
+        self.on_change = on_change
+        name_lbl = QLabel(name)
+        name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        name_lbl.setStyleSheet(f"color: {color}; font-weight: 700; font-size: 13px;")
+        self.num = _StepNumber(self)
+        up, down = QToolButton(), QToolButton()
+        for btn, arrow, d in ((up, Qt.ArrowType.UpArrow, 1), (down, Qt.ArrowType.DownArrow, -1)):
+            btn.setArrowType(arrow)
+            btn.setFixedSize(46, 20)
+            btn.setAutoRepeat(True)
+            btn.setAutoRepeatDelay(400)
+            btn.setAutoRepeatInterval(90)
+            btn.setStyleSheet(_STEP_ARROW_STYLE)
+            btn.clicked.connect(lambda _=False, d=d: self.step(d))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        for w in (name_lbl, up, self.num, down):
+            lay.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.setToolTip((tip + "\n" if tip else "")
+                        + "Klik op het getal = scrollwiel aan/uit, dubbelklik = terug naar 0.")
+
+    def step(self, n: int):
+        v = int(np.clip(self.value + n, self.lo, self.hi))
+        if v != self.value:
+            self.set_value(v)
+            self.on_change(v)
+
+    def set_value(self, v: int):
+        self.value = int(v)
+        self.num.setText(f"{self.value:+d}" if self.value else "0")
+
+
+# (attribuut, naam, kleur, tooltip)
+CC_BOXES = [
+    ("cc_c", "C", "#3cc8d8", "Cyaan: + = meer cyaan, − = meer rood."),
+    ("cc_m", "M", "#d455cf", "Magenta: + = meer magenta, − = meer groen."),
+    ("cc_y", "Y", "#e2c13c", "Geel: + = meer geel, − = meer blauw."),
+    ("cc_b", "B", "#dddddd", "Belichting: + = lichter, − = donkerder (0,1 stop per stap)."),
+]
+
+
 # (attribuut, naam, groefkleur, tooltip) — volgorde zoals het Basis-paneel van Lightroom
 BASIC_SLIDERS = {
     "Witbalans": [
@@ -478,6 +590,36 @@ class EditorView(QWidget):
         gl.addWidget(rot_all_btn, 2, 0, 1, 2)
         gl.addWidget(hint, 3, 0, 1, 2)
         side.addWidget(Section("Uitsnede", g))
+
+        # Kleurcorrectie (C/M/Y/B, zoals een labscanner)
+        ccw = QWidget()
+        ccl = QVBoxLayout(ccw)
+        ccl.setContentsMargins(0, 0, 0, 0)
+        ccl.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.cc_boxes: dict[str, StepBox] = {}
+        for attr, name, color, tip in CC_BOXES:
+            rng = proc.CC_B_RANGE if attr == "cc_b" else proc.CC_RANGE
+            box = StepBox(name, color, -rng, rng, lambda v, a=attr: self._on_cc(a, v), tip)
+            self.cc_boxes[attr] = box
+            row.addWidget(box)
+        ccl.addLayout(row)
+        cc_hint = QLabel("Stap C/M/Y = 0,05 stop, B = 0,1 stop. Werkt bovenop Temperatuur/Tint "
+                         "en Belichting.")
+        cc_hint.setWordWrap(True)
+        cc_hint.setStyleSheet("color: #9a9a9a;")
+        ccl.addWidget(cc_hint)
+        cc_row = QHBoxLayout()
+        cc_reset = QPushButton("Resetten")
+        cc_reset.clicked.connect(self._reset_cc)
+        cc_all = QPushButton("Op alle foto's")
+        cc_all.setToolTip("Zelfde filmrol? Gebruik deze C/M/Y/B-waarden voor alle foto's.")
+        cc_all.clicked.connect(self._apply_cc_all)
+        cc_row.addWidget(cc_reset)
+        cc_row.addWidget(cc_all)
+        ccl.addLayout(cc_row)
+        side.addWidget(Section("Kleurcorrectie", ccw))
 
         # Basis (Lightroom-stijl)
         basic = QWidget()
@@ -984,6 +1126,8 @@ class EditorView(QWidget):
         for attr, sl in self.sliders.items():
             sl.set_value(getattr(s, attr))
         self.chroma_sl.set_value(s.chroma_nr)
+        for attr, box in self.cc_boxes.items():
+            box.set_value(getattr(s, attr))
         self.curve_editor.set_curves({c: getattr(s, c) for c in proc.CURVE_CHANNELS})
         self._update_swatch()
 
@@ -1195,6 +1339,36 @@ class EditorView(QWidget):
         self._push_undo(attr)
         setattr(self.s, attr, v)
         self._apply_tone()
+
+    def _on_cc(self, attr: str, v: int):
+        if not self.photos or self._rot_img is None:
+            self.cc_boxes[attr].set_value(getattr(self.s, attr) if self.photos else 0)
+            return
+        self._push_undo(attr)
+        setattr(self.s, attr, v)
+        self._apply_tone()
+
+    def _reset_cc(self):
+        if self._rot_img is None or not any(getattr(self.s, a) for a in proc.CC_ATTRS):
+            return
+        self._push_undo()
+        for a in proc.CC_ATTRS:
+            setattr(self.s, a, 0)
+        self._sync_controls()
+        self._apply_tone()
+
+    def _apply_cc_all(self):
+        if not self.photos:
+            return
+        vals = {a: getattr(self.s, a) for a in proc.CC_ATTRS}
+        for p in self.photos:
+            if any(getattr(p.settings, a) != v for a, v in vals.items()):
+                self._push_undo(photo=p)
+                for a, v in vals.items():
+                    setattr(p.settings, a, v)
+        txt = " ".join(f"{a[-1].upper()} {v:+d}" if v else f"{a[-1].upper()} 0"
+                       for a, v in vals.items())
+        self.status_lbl.setText(f"Kleurcorrectie ({txt}) toegepast op {len(self.photos)} foto's.")
 
     def _on_chroma_nr(self, v):
         if not self.photos:

@@ -34,6 +34,11 @@ class EditSettings:
     blacks: float = 0.0
     clarity: float = 0.0
     vibrance: float = 0.0
+    # Kleurcorrectie zoals bij een labscanner (Frontier/Noritsu): hele stappen
+    cc_c: int = 0                     # + = cyaan (minder rood)
+    cc_m: int = 0                     # + = magenta (minder groen)
+    cc_y: int = 0                     # + = geel (minder blauw)
+    cc_b: int = 0                     # + = lichter (alle kanalen)
     # Tooncurves: punten (invoer, uitvoer) 0..1; tuples zodat kopieën (undo) los staan
     curve_rgb: tuple = ((0.0, 0.0), (1.0, 1.0))
     curve_r: tuple = ((0.0, 0.0), (1.0, 1.0))
@@ -266,12 +271,24 @@ POST_EXACT = 65536       # tabelgrootte voor de export: één stap per 16-bit ni
 _CH = np.arange(3)
 
 
+# Kleurcorrectie C/M/Y/B (blokjes met pijltjes): stops per stap. Een stap C/M/Y haalt
+# licht weg uit één kanaal, zoals een filter; C+M+Y evenveel = alleen donkerder.
+CC_STEP_STOPS = 0.05
+CC_B_STEP_STOPS = 0.1
+CC_RANGE = 20            # C/M/Y: -20..+20 stappen (±1 stop; 5 stappen is al een flinke correctie)
+CC_B_RANGE = 30          # B: -30..+30 stappen (±3 stops)
+CC_ATTRS = ("cc_c", "cc_m", "cc_y", "cc_b")
+
+
 def wb_shift(s: "EditSettings") -> np.ndarray:
-    """Verschuiving per kanaal (stops) voor Temperatuur en Tint."""
+    """Verschuiving per kanaal (stops): Temperatuur/Tint en de kleurcorrectie C/M/Y/B.
+    Gelijke verschuiving op alle kanalen = belichting (B)."""
     t, m = s.temperature, s.tint
-    return np.array([t * WB_TEMP_STOPS + 0.5 * m * WB_TINT_STOPS,
-                     -m * WB_TINT_STOPS,
-                     -t * WB_TEMP_STOPS + 0.5 * m * WB_TINT_STOPS], np.float32)
+    cmy = np.array([s.cc_c, s.cc_m, s.cc_y], np.float32) * CC_STEP_STOPS
+    return (np.array([t * WB_TEMP_STOPS + 0.5 * m * WB_TINT_STOPS,
+                      -m * WB_TINT_STOPS,
+                      -t * WB_TEMP_STOPS + 0.5 * m * WB_TINT_STOPS], np.float32)
+            - cmy + s.cc_b * CC_B_STEP_STOPS)
 
 
 def tone_curve(x: np.ndarray, stops: float, exposure: float, contrast: float,

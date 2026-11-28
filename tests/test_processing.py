@@ -142,6 +142,30 @@ def test_temperature_warms():
     assert out[0] > out[2] + 5, out
 
 
+def test_cmyb_directions():
+    """+C = minder rood, +M = minder groen, +Y = minder blauw, +B = alles lichter;
+    C+M+Y evenveel = alleen donkerder (zoals filters)."""
+    img = synthetic_negative()
+    s = _settings(img)
+    idx, stops = P.positive_index(img, s.crop, s.film_base, True)
+    ref = P.preview_positive(idx, stops, s).astype(float).reshape(-1, 3).mean(0)
+    for attr, ch in (("cc_c", 0), ("cc_m", 1), ("cc_y", 2)):
+        t = _settings(img)
+        setattr(t, attr, 4)
+        out = P.preview_positive(idx, stops, t).astype(float).reshape(-1, 3).mean(0)
+        d = out - ref
+        # andere kanalen bewegen iets mee door de verzadiging (rond de luminantie)
+        others = max(abs(d[(ch + 1) % 3]), abs(d[(ch + 2) % 3]))
+        assert d[ch] < -3 and others < abs(d[ch]) / 4, (attr, d)
+    t = _settings(img)
+    t.cc_c = t.cc_m = t.cc_y = 2
+    sh = P.wb_shift(t)
+    assert np.allclose(sh, sh[0]) and sh[0] < 0, sh
+    t = _settings(img)
+    t.cc_b = 3
+    assert np.allclose(P.wb_shift(t), 0.3), P.wb_shift(t)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

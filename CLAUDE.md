@@ -108,6 +108,13 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 6b. **Lightroom-achtige regelaars** (alle −1..1, UI toont −100..+100), volgorde in de pijplijn:
    - *Temperatuur/Tint* (`wb_shift`): verschuiving per kanaal in stops vóór de papiercurve
      (als kleurfilters onder de vergroter); ±1 = 0,3 / 0,25 stop.
+   - *Kleurcorrectie C/M/Y/B* (`cc_c/m/y/b`, hele stappen, blokjes met ▲/▼ zoals een
+     labscanner Frontier/Noritsu): zit in dezelfde verschuiving als Temperatuur/Tint
+     (`wb_shift`), telt daarbij op. +C/+M/+Y = minder rood/groen/blauw licht, 0,05 stop per
+     stap (`CC_STEP_STOPS`, ±20); B = belichting, 0,1 stop per stap (±30). C+M+Y evenveel =
+     alleen donkerder. Richting = schermlogica (Y▲ = geler), níet donkere-kamerlogica.
+     Stapgrootte gekozen met contactsheet: 1 stap net zichtbaar, 5 stappen flink.
+     Bewust naast Temperatuur/Tint gehouden (gebruiker: schuiven grof, blokjes precies).
    - *Hooglichten/Schaduwen/Witte/Zwarte kleuren* (`_tone_adjust`): **globale** curve-
      aanpassing na de papiercurve (piek bij 2/3, 1/3, wit- en zwartpunt). Niet lokaal zoals
      in Lightroom — eerlijk benoemen als de gebruiker ernaar vraagt.
@@ -145,7 +152,9 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   foto (~2–3 s, ~300 MB, vrijgegeven bij volgende foto) en rendert alleen het zichtbare stuk
   in een worker (`_render_detail`). Bij bewerken op 100% wordt alleen het zichtbare stuk
   vernieuwd (~100–160 ms).
-- Zijpaneel (scrollbaar, inklapbare secties): Filmbasis, Uitsnede, **Basis** (Witbalans /
+- Zijpaneel (scrollbaar, inklapbare secties): Filmbasis, Uitsnede, **Kleurcorrectie** (C/M/Y/B-
+  blokjes, `StepBox`; klik op getal = scrollwiel aan/uit zoals de sliders, dubbelklik = 0,
+  pijltje vasthouden = herhalen, "Op alle foto's"), **Basis** (Witbalans /
   Toon / Aanwezigheid, zoals Lightroom), **Tooncurve** (RGB/R/G/B-knoppen, histogram van het
   positief erachter; klik = punt, slepen, dubbelklik/rechtsklik = verwijderen), Detail
   (kleurruis). Dubbelklik op schuif of naam = terug naar 0. Curve-editor: `ui/curve_widget.py`.
@@ -216,6 +225,7 @@ nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto
 
 Klaar: import, editor (negatief/positief, pipet, auto-crop + handmatig, draaien), tooncurve,
 Lightroom-regelaars (temp/tint, hooglichten/schaduwen/wit/zwart, helderheid, levendigheid),
+kleurcorrectie C/M/Y/B (blokjes),
 puntcurves RGB + per kanaal,
 verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
 bij overbelichting, live mode (map volgen, wachtrij, RAW boven JPG).
