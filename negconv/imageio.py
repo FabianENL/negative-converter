@@ -51,28 +51,19 @@ def _resize_max(img: np.ndarray, max_size: int) -> np.ndarray:
     return img
 
 
-_SRGB_TO_XYZ = np.array([[0.4124564, 0.3575761, 0.1804375],
-                         [0.2126729, 0.7151522, 0.0721750],
-                         [0.0193339, 0.1191920, 0.9503041]])
-
-
-def _cam_to_srgb(raw) -> np.ndarray:
-    """Camera-RGB (witgebalanceerd) -> lineair sRGB, zoals dcraw/LibRaw dat afleidt."""
-    xyz_to_cam = np.asarray(raw.rgb_xyz_matrix, np.float64)[:3]
-    if not np.any(xyz_to_cam):
-        return np.eye(3)
-    cam_from_srgb = xyz_to_cam @ _SRGB_TO_XYZ
-    cam_from_srgb /= cam_from_srgb.sum(axis=1, keepdims=True)
-    return np.linalg.inv(cam_from_srgb)
-
-
 def _load_raw(path: str, half_size: bool = True) -> np.ndarray:
-    """RAW -> lineair sRGB zonder afkappen.
+    """RAW -> lineaire camera-RGB (alleen witbalans), zonder afkappen.
 
-    LibRaw levert alleen camerakanalen (geen witbalans, geen matrix), want die stappen
-    kappen in 16-bit af — juist het rode kanaal van het oranje filmmasker. Witbalans en
-    matrix doen we daarna in float. Alles wordt geschaald naar max 1.0; pixels die op de
-    sensor verzadigd zijn worden exact (1, 1, 1) (SATURATED).
+    Bewust GEEN camera->sRGB-matrix vóór de inversie. Die matrix is gemaakt voor gewone
+    scènes en mengt de kanalen sterk (diagonaal ~1,5, negatieve kruistermen). Op een
+    negatief, vóór de logaritme en de zwart/witpuntrekking per kanaal, gaf dat oververzadigde
+    kleuren en zweem (gemeten op 65 scans: 21% van de pixels met een afgekapt kanaal, nu 6%).
+    Inverteren in camera-RGB doet een "scanner" ook; de filmbasis-normalisatie maakt de
+    witbalans daarna toch neutraal.
+
+    LibRaw levert alleen camerakanalen (user_wb 1, output_color raw), want witbalans in
+    16-bit kapt juist het rode kanaal van het oranje masker af. Alles wordt geschaald naar
+    max 1.0; pixels die op de sensor verzadigd zijn worden exact (1, 1, 1) (SATURATED).
     """
     with open(path, "rb") as f, rawpy.imread(f) as raw:
         cam = raw.postprocess(
@@ -85,19 +76,14 @@ def _load_raw(path: str, half_size: bool = True) -> np.ndarray:
             adjust_maximum_thr=0.0,
         )
         wb = np.asarray(raw.camera_whitebalance[:3], np.float64)
-        matrix = _cam_to_srgb(raw)
     if not np.all(wb > 0):
         wb = np.ones(3)
-    wb /= wb[1]
 
     saturated = cam.max(axis=2) >= 65535 * 0.99
-    m = (matrix * wb[None, :]).astype(np.float32) / 65535.0  # wb eerst, dan matrix
-    img = cam.reshape(-1, 3).astype(np.float32) @ m.T
+    gain = (wb / wb.max() / 65535.0).astype(np.float32)  # grootste waarde wordt 1.0
+    img = cam.astype(np.float32)
     del cam
-    img = img.reshape(saturated.shape + (3,))
-    scale = float(np.clip(m, 0, None).sum(axis=1).max()) * 65535.0  # grootst mogelijke waarde
-    img /= scale
-    np.clip(img, 0.0, 1.0, out=img)
+    img *= gain
     img[saturated] = 1.0
     return img
 

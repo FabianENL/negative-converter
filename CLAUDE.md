@@ -75,12 +75,17 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 
 ## Beeldpijplijn en bewuste keuzes
 
-1. **RAW inlezen zonder afkappen** (`imageio._load_raw`): LibRaw levert alleen camera-RGB
-   (`user_wb=[1,1,1,1]`, `output_color=raw`, `adjust_maximum_thr=0`); witbalans + cam→sRGB
-   matrix (afgeleid uit `rgb_xyz_matrix`, zoals dcraw) doen we zelf in float.
-   *Waarom:* camera-WB (rood ×2,3) + matrix in LibRaw kapten het rode kanaal af — precies het
-   oranje masker. Alles wordt geschaald naar max 1.0; **sensor-verzadigde pixels worden exact
-   (1,1,1)** (wordt gebruikt voor de overbelichtingswaarschuwing en filmbasis-schatting).
+1. **RAW inlezen zonder afkappen, in camera-RGB** (`imageio._load_raw`): LibRaw levert
+   alleen camera-RGB (`user_wb=[1,1,1,1]`, `output_color=raw`, `adjust_maximum_thr=0`);
+   alleen de witbalans doen we zelf in float. **Géén cam→sRGB-matrix vóór de inversie.**
+   *Waarom:* camera-WB in LibRaw kapte het rode kanaal af (het oranje masker). En de
+   cam→sRGB-matrix (diagonaal ~1,5, negatieve kruistermen) gaf op het negatief
+   oververzadiging en zweem (avondfoto's geel, sommige blauw/paars). Gemeten op 65 scans
+   (DSC08564–08637): mediane verzadiging 0,21 → 0,13, pixels met afgekapt kanaal 21% → 6%.
+   Gebruiker vond de kleuren "niet kloppen / oververzadigd". Matrix ná de inversie
+   geprobeerd: brengt de oververzadiging terug. Alles wordt geschaald naar max 1.0;
+   **sensor-verzadigde pixels worden exact (1,1,1)** (wordt gebruikt voor de
+   overbelichtingswaarschuwing en filmbasis-schatting).
 2. **Werkbeeld** = half_size RAW verkleind tot max 2000 px (snel bewerken). Volle resolutie
    alleen voor export en 1:1-zoom. Half en vol komen binnen ~0,3% overeen (gecontroleerd).
 3. **Filmbasis** (witbalans negatief): pipet (mediaan van een vlakje) of automatisch
