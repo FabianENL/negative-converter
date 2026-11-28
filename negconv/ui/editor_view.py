@@ -6,11 +6,11 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, fields, replace
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
+    QMenu, QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -189,6 +189,13 @@ class WheelLockSlider(QSlider):
         super().hideEvent(e)
 
 
+def _apply_all_menu(widget: QWidget, text: str, callback, pos) -> None:
+    """Rechtsklikmenu met één actie: deze ene instelling op alle foto's toepassen."""
+    menu = QMenu(widget)
+    menu.addAction(text).triggered.connect(lambda _checked=False: callback())
+    menu.exec(pos)
+
+
 class LabeledSlider(QWidget):
     """Slider met naam en waarde; waarde = int / scale. Dubbelklik = standaardwaarde.
 
@@ -199,6 +206,8 @@ class LabeledSlider(QWidget):
                  groove: str = _GROOVE_PLAIN):
         super().__init__()
         self.scale, self.fmt = scale, fmt
+        self.name = name
+        self.apply_all = None  # rechtsklik: "op alle foto's toepassen" (ingesteld door de editor)
         self.slider = WheelLockSlider(groove)
         self.slider.setRange(lo, hi)
         self.value_lbl = QLabel()
@@ -216,6 +225,11 @@ class LabeledSlider(QWidget):
         # zoals Lightroom: ook dubbelklik op de naam
         name_lbl.mouseDoubleClickEvent = lambda _e: self.slider.on_double_click()
         self._show(0)
+
+    def contextMenuEvent(self, e):
+        if self.apply_all is not None:
+            _apply_all_menu(self, f"{self.name} ({self.value_lbl.text()}) op alle foto's toepassen",
+                            self.apply_all, e.globalPos())
 
     def _show(self, v):
         val = v / self.scale
@@ -341,6 +355,8 @@ class StepBox(QWidget):
         super().__init__()
         self.lo, self.hi, self.value = lo, hi, 0
         self.on_change = on_change
+        self.name = name
+        self.apply_all = None
         name_lbl = QLabel(name)
         name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         name_lbl.setStyleSheet(f"color: {color}; font-weight: 700; font-size: 13px;")
@@ -361,6 +377,11 @@ class StepBox(QWidget):
             lay.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
         self.setToolTip((tip + "\n" if tip else "")
                         + "Klik op het getal = scrollwiel aan/uit, dubbelklik = terug naar 0.")
+
+    def contextMenuEvent(self, e):
+        if self.apply_all is not None:
+            _apply_all_menu(self, f"{self.name} ({self.num.text()}) op alle foto's toepassen",
+                            self.apply_all, e.globalPos())
 
     def step(self, n: int):
         v = int(np.clip(self.value + n, self.lo, self.hi))
@@ -490,6 +511,32 @@ class EditorView(QWidget):
         top.addWidget(self.undo_btn)
         top.addWidget(self.redo_btn)
         top.addWidget(self.live_lbl)
+        self.auto_next_chk = QCheckBox("Automatisch naar nieuwe foto")
+        self.auto_next_chk.setToolTip(
+            "Live mode: spring naar een nieuwe foto zodra die binnenkomt.\n"
+            "Wacht tot je klaar bent met slepen, exporteren of een dialoogvenster.")
+        self.auto_next_chk.setChecked(QSettings().value("live/auto_next", True, type=bool))
+        self.auto_next_chk.toggled.connect(lambda on: QSettings().setValue("live/auto_next", on))
+        self.auto_next_chk.hide()
+        top.addWidget(self.auto_next_chk)
+        self.inherit_chk = QCheckBox("Instellingen overnemen")
+        self.inherit_chk.setToolTip(
+            "Live mode: een nieuwe foto krijgt de bewerkingen van de foto die je nu bewerkt\n"
+            "(of van de laatst geëxporteerde als de wachtrij leeg is).\n"
+            "Uitsnede wordt per foto automatisch bepaald; filmbasis alleen als die met de pipet\n"
+            "gekozen is.")
+        self.inherit_chk.setChecked(QSettings().value("live/inherit", False, type=bool))
+        self.inherit_chk.toggled.connect(lambda on: QSettings().setValue("live/inherit", on))
+        self.inherit_chk.hide()
+        top.addWidget(self.inherit_chk)
+        self._live_template: proc.EditSettings | None = None  # laatst bewerkte, uit de wachtrij
+        self._group_seq = 0  # "op alle foto's": één Ctrl+Z draait het op alle foto's terug
+        # automatisch wisselen naar de nieuwste foto, uitgesteld zolang je bezig bent
+        self._pending_new = False
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.setInterval(250)
+        self._auto_timer.timeout.connect(self._try_auto_switch)
         top.addStretch()
         top.addWidget(self.prev_btn)
         top.addWidget(self.title_lbl)
@@ -602,6 +649,7 @@ class EditorView(QWidget):
         for attr, name, color, tip in CC_BOXES:
             rng = proc.CC_B_RANGE if attr == "cc_b" else proc.CC_RANGE
             box = StepBox(name, color, -rng, rng, lambda v, a=attr: self._on_cc(a, v), tip)
+            box.apply_all = lambda a=attr, n=name: self._apply_to_all([a], f"Kleurcorrectie {n}")
             self.cc_boxes[attr] = box
             row.addWidget(box)
         ccl.addLayout(row)
@@ -642,7 +690,9 @@ class EditorView(QWidget):
                 else:
                     sl = LabeledSlider(name, -100, 100, 100, _int_fmt,
                                        lambda v, a=attr: self._on_slider(a, v), groove=groove)
-                sl.setToolTip((tip + "\n" if tip else "") + "Dubbelklik = terug naar 0.")
+                sl.setToolTip((tip + "\n" if tip else "") + "Dubbelklik = terug naar 0. "
+                              "Rechtsklik = op alle foto's toepassen.")
+                sl.apply_all = lambda a=attr, n=name: self._apply_to_all([a], n)
                 self.sliders[attr] = sl
                 bl.addWidget(sl)
         reset_btn = QPushButton("Basis resetten")
@@ -668,6 +718,10 @@ class EditorView(QWidget):
             btn.setStyleSheet(f"QPushButton {{ color: {color}; font-weight: 600; padding: 3px 0; }}"
                               "QPushButton:checked { background: #5a5a60; }")
             btn.setProperty("curve_attr", attr)
+            btn.setToolTip("Rechtsklik = deze curve (of alle curves) op alle foto's toepassen.")
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, b=btn, a=attr, n=label: self._curve_menu(b, a, n, pos))
             self.curve_group.addButton(btn, i)
             ch_row.addWidget(btn)
         self.curve_group.idClicked.connect(self._on_curve_channel)
@@ -701,6 +755,7 @@ class EditorView(QWidget):
                                        self._on_chroma_nr, default=proc.EditSettings.chroma_nr)
         self.chroma_sl.setToolTip("Haalt gekleurde sensorruis weg; de filmkorrel (helderheid) "
                                   "blijft. Beoordelen op 100% (dubbelklik in het beeld).")
+        self.chroma_sl.apply_all = lambda: self._apply_to_all(["chroma_nr"], "Kleurruis verminderen")
         dl.addWidget(self.chroma_sl)
         side.addWidget(Section("Detail", detail))
 
@@ -745,7 +800,7 @@ class EditorView(QWidget):
 
     # ================================================================== ongedaan maken
     def _push_undo(self, kind: str | None = None, photo: Photo | None = None,
-                   snapshot: proc.EditSettings | None = None):
+                   snapshot: proc.EditSettings | None = None, group: int | None = None):
         """Bewaar de huidige instellingen vóór een wijziging.
 
         Wijzigingen van hetzelfde soort kort na elkaar (slepen, schuiven) worden
@@ -761,7 +816,10 @@ class EditorView(QWidget):
             return
         self._last_change = (photo.path, kind, now)
         stack = self._undo.setdefault(photo.path, [])
-        stack.append(snapshot or replace(photo.settings))
+        snap = snapshot or replace(photo.settings)
+        if group is not None:
+            snap._undo_group = group  # zelfde groep = samen ongedaan maken op alle foto's
+        stack.append(snap)
         del stack[:-UNDO_LIMIT]
         self._redo.pop(photo.path, None)
         self._update_undo_buttons()
@@ -787,17 +845,42 @@ class EditorView(QWidget):
         stack = source.get(path)
         if not stack:
             return
-        target.setdefault(path, []).append(replace(self.s))
         snap = stack.pop()
-        for f in fields(snap):  # in place: het settings-object wordt gedeeld met MainWindow
-            setattr(self.s, f.name, getattr(snap, f.name))
+        group = getattr(snap, "_undo_group", None)
+        done = 0
+        for p in self.photos:
+            if p.path == path:
+                s_ = snap
+            else:  # "op alle foto's": dezelfde stap ook op de andere foto's
+                st = source.get(p.path)
+                if group is None or not st or getattr(st[-1], "_undo_group", None) != group:
+                    continue
+                s_ = st.pop()
+            cur = replace(p.settings)
+            if group is not None:
+                cur._undo_group = group
+            target.setdefault(p.path, []).append(cur)
+            for f in fields(s_):  # in place: het settings-object wordt gedeeld met MainWindow
+                setattr(p.settings, f.name, getattr(s_, f.name))
+            done += 1
         self._last_change = (None, None, 0.0)
         self.pick_btn.setChecked(False)
         self._update_rot_img()
+        # Een momentopname van vóór het laden (bv. via "op alle foto's") heeft nog geen
+        # uitsnede/filmbasis (None = nog niet bepaald): opnieuw bepalen, zoals bij laden.
+        s = self.s
+        if s.crop is None:
+            s.crop = proc.auto_crop(self._rot_img)
+        if s.film_base is None:
+            s.film_base = proc.estimate_film_base(self._rot_img, s.crop)
+            s.base_source = "auto"
         self._sync_controls()
         self._refresh_negative()
         self._recompute_positive()
         self._update_undo_buttons()
+        if group is not None:
+            what = "Ongedaan gemaakt" if source is self._undo else "Opnieuw gedaan"
+            self.status_lbl.setText(f"{what} op {done} foto's.")
 
     def _update_undo_buttons(self):
         path = self._current_path()
@@ -878,6 +961,9 @@ class EditorView(QWidget):
         self.live_lbl.setToolTip(f"Live mode: nieuwe foto's in {folder} komen in de wachtrij.\n"
                                  "Na exporteren gaat een foto uit de wachtrij.")
         self.live_lbl.show()
+        self.auto_next_chk.show()
+        self.inherit_chk.show()
+        self._live_template = None
         self.trash_btn.show()
         self.untrash_btn.show()
         self._trash_stack.clear()
@@ -888,6 +974,11 @@ class EditorView(QWidget):
     def stop_live(self):
         self.live_folder = None
         self.live_lbl.hide()
+        self.auto_next_chk.hide()
+        self.inherit_chk.hide()
+        self._live_template = None
+        self._pending_new = False
+        self._auto_timer.stop()
         self.trash_btn.hide()
         self.untrash_btn.hide()
         self._trash_stack.clear()
@@ -910,15 +1001,55 @@ class EditorView(QWidget):
         self._update_title()
         self._update_undo_buttons()
 
+    def _inherit_settings(self, photo: Photo):
+        """Live mode: bewerkingen van de huidige (of laatst bewerkte) foto overnemen.
+        In place: het settings-object wordt gedeeld met MainWindow."""
+        src = self.s if self.photos else self._live_template
+        if src is None:
+            return
+        dst = photo.settings
+        for f in fields(src):
+            if f.name in ("crop", "film_base", "base_source"):
+                continue
+            setattr(dst, f.name, getattr(src, f.name))
+        if src.base_source == "picked" and src.film_base is not None:
+            dst.film_base, dst.base_source = src.film_base, "picked"
+
     def live_add(self, photo: Photo):
+        if self.inherit_chk.isChecked():
+            self._inherit_settings(photo)
         self.photos.append(photo)
         if len(self.photos) == 1:
             self.show_index(0)
-        else:
-            self._update_title()
-            self._request(photo.path)  # alvast laden op de achtergrond
-            self.status_lbl.setText(f"Nieuw in de wachtrij: {os.path.basename(photo.path)} "
-                                    f"({len(self.photos)} in totaal).")
+            return
+        self._update_title()
+        self._request(photo.path)  # alvast laden op de achtergrond
+        self.status_lbl.setText(f"Nieuw in de wachtrij: {os.path.basename(photo.path)} "
+                                f"({len(self.photos)} in totaal).")
+        if self.auto_next_chk.isChecked():
+            self._pending_new = True
+            self._try_auto_switch()
+
+    def _busy(self) -> bool:
+        """Niet wegspringen terwijl je sleept, exporteert of een dialoog open hebt."""
+        return (QApplication.mouseButtons() != Qt.MouseButton.NoButton
+                or getattr(self, "_export_thread", None) is not None
+                or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None)
+
+    def _try_auto_switch(self):
+        """Live mode: naar de nieuwste foto; bij bezig later opnieuw proberen."""
+        if not self._pending_new or not self.live_folder or not self.photos:
+            self._pending_new = False
+            return
+        if self._busy():
+            self._auto_timer.start()
+            return
+        self._pending_new = False
+        if self.index != len(self.photos) - 1:
+            self.show_index(len(self.photos) - 1)
+            self.status_lbl.setText(f"Nieuwe foto: {os.path.basename(self._current_path())} "
+                                    f"({len(self.photos)} in de wachtrij).")
 
     def live_replace(self, old_path: str, photo: Photo):
         """De RAW kwam later binnen dan de JPG met dezelfde naam: RAW gebruiken."""
@@ -1000,6 +1131,8 @@ class EditorView(QWidget):
         if not paths:
             return
         cur = self._current_path()
+        if cur in paths:  # voor "Instellingen overnemen" als de wachtrij leeg raakt
+            self._live_template = replace(self.s)
         before = sum(1 for p in self.photos[:self.index] if p.path in paths)
         self.photos = [p for p in self.photos if p.path not in paths]
         for path in paths:
@@ -1204,11 +1337,7 @@ class EditorView(QWidget):
         s = self.s
         if s.film_base is None:
             return
-        for p in self.photos:
-            self._push_undo(photo=p)
-            p.settings.film_base = s.film_base
-            p.settings.base_source = s.base_source
-        self.status_lbl.setText(f"Filmbasis toegepast op {len(self.photos)} foto's.")
+        self._apply_to_all(["film_base", "base_source"], "Filmbasis")
 
     def _on_crop_changing(self, crop):
         if self._rot_img is None:
@@ -1358,17 +1487,35 @@ class EditorView(QWidget):
         self._apply_tone()
 
     def _apply_cc_all(self):
-        if not self.photos:
+        self._apply_to_all(list(proc.CC_ATTRS), "Kleurcorrectie (C/M/Y/B)")
+
+    def _apply_to_all(self, attrs: list[str], label: str):
+        """Eén instelling (de waarde van de huidige foto) op alle foto's zetten; de rest van
+        de bewerkingen per foto blijft. Eén Ctrl+Z draait het op alle foto's terug."""
+        if not self.photos or self._rot_img is None:
             return
-        vals = {a: getattr(self.s, a) for a in proc.CC_ATTRS}
+        vals = {a: getattr(self.s, a) for a in attrs}
+        self._group_seq += 1
+        changed = 0
         for p in self.photos:
-            if any(getattr(p.settings, a) != v for a, v in vals.items()):
-                self._push_undo(photo=p)
-                for a, v in vals.items():
-                    setattr(p.settings, a, v)
-        txt = " ".join(f"{a[-1].upper()} {v:+d}" if v else f"{a[-1].upper()} 0"
-                       for a, v in vals.items())
-        self.status_lbl.setText(f"Kleurcorrectie ({txt}) toegepast op {len(self.photos)} foto's.")
+            # Ook bij foto's die al gelijk waren een stap vastleggen: zo lopen de
+            # geschiedenissen gelijk en draait Ctrl+Z (vanaf elke foto) dezelfde actie terug.
+            changed += any(getattr(p.settings, a) != v for a, v in vals.items())
+            self._push_undo(photo=p, group=self._group_seq)
+            for a, v in vals.items():
+                setattr(p.settings, a, v)
+        self._last_change = (None, None, 0.0)
+        self._update_undo_buttons()
+        self.status_lbl.setText(f"{label} toegepast op alle {len(self.photos)} foto's "
+                                f"({changed} aangepast). Ctrl+Z = op alle foto's terug.")
+
+    def _curve_menu(self, btn, attr: str, name: str, pos):
+        menu = QMenu(btn)
+        menu.addAction(f"Curve {name} op alle foto's toepassen").triggered.connect(
+            lambda _checked=False: self._apply_to_all([attr], f"Curve {name}"))
+        menu.addAction("Alle curves (RGB, R, G, B) op alle foto's toepassen").triggered.connect(
+            lambda _checked=False: self._apply_to_all(list(proc.CURVE_CHANNELS), "Alle curves"))
+        menu.exec(btn.mapToGlobal(pos))
 
     def _on_chroma_nr(self, v):
         if not self.photos:

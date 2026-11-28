@@ -168,6 +168,14 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   werkte niet meer). 200 ms door de gebruiker goedgekeurd.
 - **Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z**: per foto een eigen geschiedenis van `EditSettings`-
   snapshots; sleep-/schuifbewegingen worden samengevoegd tot één stap.
+- **Eén instelling op alle foto's** (import én live): rechtsklik op een schuif, C/M/Y/B-blokje
+  of curveknop (RGB/R/G/B) → "… op alle foto's toepassen". Alleen díe waarde wordt
+  overgenomen (niet opgeteld); de rest per foto blijft. Gebruiker wilde uitdrukkelijk géén
+  synchroniseren van hele foto's. `_apply_to_all(attrs, label)`; ook gebruikt door
+  "Filmbasis → alle foto's" en "Kleurcorrectie → Op alle foto's". Undo als groep
+  (`snap._undo_group`): bij álle foto's een stap vastleggen (ook als ze al gelijk waren),
+  dan draait één Ctrl+Z vanaf elke foto de actie overal terug. Rechtsklik op de curve zelf
+  = punt verwijderen, daarom zit het menu op de kanaalknoppen.
 - PageUp/PageDown = vorige/volgende, P = pipet, Esc = pipet uit, Ctrl+E = exporteren.
 - Export: huidige of alle foto's, JPG (kwaliteit) en/of TIFF 16-bit, standaardmap
   `<bronmap>/positief`, keuzes onthouden via `QSettings`. Bestaande bestanden worden
@@ -181,10 +189,17 @@ nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto
   het starten wordt genegeerd.
 - Een bestand telt pas als het ≥1 s onveranderd is (grootte + mtime) en te openen is
   (camera-software schrijft in stukjes / houdt het bestand op slot).
+- **Vinkje "Instellingen overnemen"** (bovenbalk, live, standaard **uit**, `live/inherit`):
+  nieuwe foto krijgt de bewerkingen van de huidige foto (of van de laatst uit de wachtrij
+  gehaalde, `_live_template`). Niet: uitsnede (per foto auto); filmbasis alleen als die met
+  de pipet gekozen is.
 - **RAW+JPG met dezelfde naam → alleen de RAW.** Een JPG wacht 4 s (`JPG_GRACE_S`) of er een
   RAW bijkomt; komt de RAW later alsnog, dan vervangt die de JPG in de wachtrij (`replace`).
-- Nieuwe foto's achteraan in de wachtrij; de editor springt niet weg van de huidige foto
-  (alleen de eerste in een lege wachtrij wordt direct getoond).
+- Nieuwe foto's achteraan in de wachtrij. **Vinkje "Automatisch naar nieuwe foto"** (bovenbalk,
+  alleen in live mode, standaard aan, onthouden in `QSettings` `live/auto_next`): de editor
+  springt naar de nieuwste foto. Uitgesteld (`_busy`, timer 250 ms) zolang een muisknop
+  ingedrukt is (slepen), een export loopt of een dialoog/popup open is. Vinkje uit = oud
+  gedrag: blijven staan (alleen de eerste in een lege wachtrij wordt direct getoond).
 - **Geslaagd geëxporteerd → uit de wachtrij** (`ExportThread.exported`), zonder pop-up
   (alleen bij fouten/annuleren). Exportbestanden worden aan de watcher doorgegeven
   (`exportTargets`) zodat export ín de live-map niet als nieuwe foto terugkomt.
@@ -220,6 +235,10 @@ nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto
   klik via `QTest.mouseClick(window.windowHandle(), …)` om het echte pad te testen.
 - Een tweede klik binnen de dubbelkliktijd komt als `MouseButtonDblClick` binnen, níet als
   press: houd daar rekening mee bij aan/uit-klikgedrag.
+- Undo-snapshots van een foto die nog niet geladen was hebben `crop`/`film_base` = None
+  ("nog niet bepaald"). `_step` bepaalt die daarna opnieuw (anders crash in `apply_crop`).
+- `QAction.triggered` geeft een bool mee: in lambda's met standaardargumenten
+  (`lambda a=attr: …`) komt die anders in `a` terecht. Gebruik `lambda _checked=False: …`.
 
 ## Status en mogelijke volgende stappen
 
