@@ -38,6 +38,8 @@ rechts positief) → exporteren.
   Frame DSC08450 is juist overbelicht (filmbasis verzadigd → waarschuwing in de app).
 - DSC08450–08452 zijn hetzelfde frame (3 opnames, iets verschoven) — handig om sensorruis
   te meten (verschil = ruis, gemeenschappelijk = korrel).
+- `test_scans/jpgs/`: camera-JPG's van dezelfde frames als de ARW's (RAW+JPG). Rood is
+  daarin afgekapt (zie 1b) — handig als referentiepaar, niet als "goede JPG".
 - **`test_scans/` staat niet in git** (~700 MB, `.gitignore`). Op een andere computer zelf
   kopiëren naar `test_scans/` in de projectmap.
 
@@ -50,6 +52,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe tests\test_processing.py   # synthetisch negatief, geen scans nodig
 .\.venv\Scripts\python.exe tests\test_live.py         # live mode: map-detectie met nep-tijd
 .\.venv\Scripts\python.exe tests\test_sidecar.py      # bewerkingen opslaan/laden
+.\.venv\Scripts\python.exe tests\test_imageio.py      # JPG/TIFF-inleesroute
 ```
 
 UI headless testen: `QT_QPA_PLATFORM=offscreen` (screenshots via `win.grab()`; tekst wordt
@@ -89,6 +92,20 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
    geprobeerd: brengt de oververzadiging terug. Alles wordt geschaald naar max 1.0;
    **sensor-verzadigde pixels worden exact (1,1,1)** (wordt gebruikt voor de
    overbelichtingswaarschuwing en filmbasis-schatting).
+1b. **JPG/TIFF/PNG** (`imageio._load_bitmap`, raakt de RAW-route níet — gecontroleerd met een
+   bit-voor-bit vingerafdruk van RAW-laden + renderen vóór/na): sRGB-gamma eraf, daarna de
+   ingebakken cameramatrix bij benadering terugrekenen met `BITMAP_UNMIX` (inverse van de
+   Sony-matrix; alle termen positief, rijen = 1 → wit blijft wit). Getest op uit ARW nagemaakte
+   "goede" JPG's (WB op filmbasis, sRGB, 8 bit): kleurverschil met de ARW-route ΔE 20 → 12,
+   lampen niet meer groen.
+   **De echte camera-JPG's van de gebruiker (`test_scans/jpgs/`, zelfde frames als de ARW's)
+   zijn niet te redden:** camera-WB (rood ×3) + licht belicht → **rood in 5–100% (mediaan 89%)
+   van het beeld op 255**, en groen zit in de schouder van Sony's tooncurve (helling 0,2–0,6
+   t.o.v. lineair). Resultaat blijft paarsig zonder oranje/rood. Daarom een eigen waarschuwing
+   (`EditorView._check_bitmap_clipping`, `imageio.bitmap_clipped`: per kanaal >2% afgekapt)
+   met advies: RAW gebruiken, of in JPG handmatige WB op de filmrand + lager belichten.
+   Niet geprobeerd/afgeraden: rood "reconstrueren" uit G/B — geeft plausibele maar verzonnen
+   kleuren.
 2. **Werkbeeld** = half_size RAW verkleind tot max 2000 px (snel bewerken). Volle resolutie
    alleen voor export en 1:1-zoom. Half en vol komen binnen ~0,3% overeen (gecontroleerd).
 3. **Filmbasis** (witbalans negatief): pipet (mediaan van een vlakje) of automatisch
@@ -147,6 +164,10 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 
 ## UI-gedrag (zoals de gebruiker het wil)
 
+- **Sorteren** op het importscherm (keuzelijst, onthouden in `QSettings` `import/sort`):
+  Toegevoegd / Naam / Bestandstype (`import_view.sort_key`: eerst RAW, dan JPG, TIFF, PNG;
+  binnen een type op naam). Nieuwe foto's vallen direct op hun plek; selectie blijft. De
+  editor en filmstrook krijgen dezelfde volgorde (`import_view.paths()`).
 - Crop-kader in het negatief: randen/hoeken slepen, binnenin slepen = verplaatsen (alleen
   als niet ingezoomd). Auto crop / Hele beeld / 90° draaien / alle foto's 180°.
 - **Zoom**: scrollen rond de muis; dubbelklik = 100% ↔ passend; slepen/middelste knop =

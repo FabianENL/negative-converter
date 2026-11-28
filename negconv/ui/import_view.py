@@ -3,18 +3,35 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
+    QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
     QVBoxLayout, QWidget,
 )
 
-from ..imageio import BITMAP_EXTS, RAW_EXTS, is_supported, load_thumbnail
+from ..imageio import BITMAP_EXTS, RAW_EXTS, ext_of, is_raw, is_supported, load_thumbnail
 from .canvas import numpy_to_qimage
 from .workers import TaskRunner
 
 THUMB = 180
+
+# Sorteren: (sleutel in QSettings, tekst in de keuzelijst)
+SORT_MODES = [("added", "Toegevoegd"), ("name", "Naam"), ("type", "Bestandstype")]
+_BITMAP_ORDER = {".jpg": 0, ".jpeg": 0, ".tif": 1, ".tiff": 1, ".png": 2}
+
+
+def sort_key(mode: str, path: str, added_index: int):
+    """Volgorde van de foto's. Bestandstype: eerst RAW, dan JPG, TIFF, PNG; binnen een
+    type op naam (DSC08570.ARW, DSC08571.ARW, …, DSC08570.JPG, …)."""
+    name = os.path.basename(path).lower()
+    if mode == "name":
+        return (name, added_index)
+    if mode == "type":
+        ext = ext_of(path)
+        group = (0, ext) if is_raw(path) else (1, _BITMAP_ORDER.get(ext, 9), ext)
+        return (group, name, added_index)
+    return (added_index,)
 
 
 def _file_filter() -> str:
@@ -31,6 +48,8 @@ class ImportView(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._items: dict[str, QListWidgetItem] = {}
+        self._added: dict[str, int] = {}  # volgorde van toevoegen (voor "Toegevoegd")
+        self._added_seq = 0
         self._thumbs = TaskRunner(max_threads=3, parent=self)
         self._thumbs.finished.connect(self._on_thumb)
         self._last_dir = os.path.expanduser("~")
@@ -56,9 +75,22 @@ class ImportView(QWidget):
         self.remove_btn.clicked.connect(self._remove_selected)
         self.clear_btn.clicked.connect(self._clear)
 
+        self.sort_box = QComboBox()
+        for key, label in SORT_MODES:
+            self.sort_box.addItem(label, key)
+        saved = QSettings().value("import/sort", "added", type=str)
+        self.sort_box.setCurrentIndex(
+            next((i for i, (k, _) in enumerate(SORT_MODES) if k == saved), 0))
+        self.sort_box.setToolTip("Volgorde van de foto's, ook in de editor en de filmstrook.\n"
+                                 "Bestandstype: eerst RAW, dan JPG, TIFF en PNG (binnen een type op naam).")
+        self.sort_box.currentIndexChanged.connect(self._on_sort_changed)
+
         bar = QHBoxLayout()
         for b in (add_btn, add_dir_btn, self.remove_btn, self.clear_btn):
             bar.addWidget(b)
+        bar.addSpacing(16)
+        bar.addWidget(QLabel("Sorteren:"))
+        bar.addWidget(self.sort_box)
         bar.addStretch()
         bar.addWidget(live_btn)
 
@@ -118,7 +150,10 @@ class ImportView(QWidget):
             item.setToolTip(f)
             self.list.addItem(item)
             self._items[f] = item
+            self._added[f] = self._added_seq
+            self._added_seq += 1
             self._thumbs.submit(f, load_thumbnail, f, THUMB * 2)
+        self._apply_sort()
         self._update_state()
 
     # ------------------------------------------------------------------ intern
@@ -140,15 +175,43 @@ class ImportView(QWidget):
             self._last_dir = d
             self.liveRequested.emit(os.path.normpath(d))
 
+    def _sort_mode(self) -> str:
+        return self.sort_box.currentData()
+
+    def _on_sort_changed(self, _i):
+        QSettings().setValue("import/sort", self._sort_mode())
+        self._apply_sort()
+
+    def _apply_sort(self):
+        """Lijst herordenen volgens de gekozen sortering; selectie blijft behouden."""
+        mode = self._sort_mode()
+        paths = self.paths()
+        order = sorted(paths, key=lambda p: sort_key(mode, p, self._added.get(p, 0)))
+        if order == paths:
+            return
+        selected = {it.data(Qt.ItemDataRole.UserRole) for it in self.list.selectedItems()}
+        self.list.blockSignals(True)
+        while self.list.count():
+            self.list.takeItem(0)  # items blijven bestaan (we houden ze vast in _items)
+        for p in order:
+            item = self._items[p]
+            self.list.addItem(item)
+            item.setSelected(p in selected)
+        self.list.blockSignals(False)
+        self._update_state()
+
     def _remove_selected(self):
         for item in self.list.selectedItems():
-            self._items.pop(item.data(Qt.ItemDataRole.UserRole), None)
+            path = item.data(Qt.ItemDataRole.UserRole)
+            self._items.pop(path, None)
+            self._added.pop(path, None)
             self.list.takeItem(self.list.row(item))
         self._update_state()
 
     def _clear(self):
         self.list.clear()
         self._items.clear()
+        self._added.clear()
         self._update_state()
 
     def _start(self):

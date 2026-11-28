@@ -88,14 +88,37 @@ def _load_raw(path: str, half_size: bool = True) -> np.ndarray:
     return img
 
 
+# JPG/TIFF: de camera (of scanner) heeft er al een kleurmatrix in verwerkt die de kanalen
+# sterk scheidt (verzadigt). Bij RAW keren we het negatief om in camera-RGB, zónder die
+# matrix (zie _load_raw). Voor bitmaps rekenen we hem bij benadering terug met de inverse van
+# een typische cameramatrix (afgeleid van de Sony-matrix; die van andere merken lijken erop).
+# Alle termen positief, rijen tellen op tot 1: wit blijft wit, nooit negatieve waarden.
+# Getest op uit ARW nagemaakte JPG's: kleurverschil met de ARW-route ΔE 20 -> 12; lampen
+# niet meer groen. Raakt de RAW-route niet.
+BITMAP_UNMIX = np.array([[0.674, 0.167, 0.159],
+                         [0.085, 0.691, 0.224],
+                         [0.019, 0.206, 0.775]], np.float32)
+_BITMAP_REMIX = np.linalg.inv(BITMAP_UNMIX).astype(np.float32)
+
+
+def _load_bitmap(path: str) -> np.ndarray:
+    """JPG/TIFF/PNG -> lineaire 'camera-achtige' RGB (sRGB-gamma eraf, matrix terug)."""
+    rgb = _decode_bitmap(path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
+    maxval = 65535.0 if rgb.dtype == np.uint16 else 255.0
+    lin = srgb_to_linear(rgb.astype(np.float32) / maxval)
+    return cv2.transform(lin, BITMAP_UNMIX)
+
+
+def bitmap_clipped(img: np.ndarray) -> np.ndarray:
+    """Aandeel pixels per kanaal (R, G, B) dat in het oorspronkelijke bestand op het
+    maximum stond (afgekapt). img = uitsnede zoals _load_bitmap die geeft."""
+    orig = cv2.transform(np.ascontiguousarray(img, np.float32), _BITMAP_REMIX)
+    return (orig >= 0.98).reshape(-1, 3).mean(axis=0)
+
+
 def load_working(path: str, max_size: int = 2000) -> np.ndarray:
     """Laadt een foto als lineaire RGB float32 (0..1), verkleind voor bewerken."""
-    if is_raw(path):
-        img = _load_raw(path)
-    else:
-        rgb = _decode_bitmap(path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
-        maxval = 65535.0 if rgb.dtype == np.uint16 else 255.0
-        img = srgb_to_linear(rgb.astype(np.float32) / maxval)
+    img = _load_raw(path) if is_raw(path) else _load_bitmap(path)
     return np.ascontiguousarray(_resize_max(img, max_size), dtype=np.float32)
 
 
@@ -103,9 +126,7 @@ def load_full(path: str) -> np.ndarray:
     """Laadt een foto op volle resolutie als lineaire RGB float32 (voor export)."""
     if is_raw(path):
         return _load_raw(path, half_size=False)
-    rgb = _decode_bitmap(path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
-    maxval = 65535.0 if rgb.dtype == np.uint16 else 255.0
-    return srgb_to_linear(rgb.astype(np.float32) / maxval)
+    return _load_bitmap(path)
 
 
 def full_size(path: str) -> tuple[int, int]:

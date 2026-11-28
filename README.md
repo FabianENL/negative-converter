@@ -15,6 +15,7 @@ Testen (synthetisch negatief, geen scans nodig):
 ```powershell
 .\.venv\Scripts\python.exe tests\test_processing.py
 .\.venv\Scripts\python.exe tests\test_sidecar.py
+.\.venv\Scripts\python.exe tests\test_imageio.py
 ```
 
 Achtergrond, ontwerpkeuzes en openstaande punten: zie [CLAUDE.md](CLAUDE.md).
@@ -22,6 +23,11 @@ Achtergrond, ontwerpkeuzes en openstaande punten: zie [CLAUDE.md](CLAUDE.md).
 ## Werking
 
 1. **Importeren** – foto's of een map toevoegen (of slepen). RAW (NEF, CR2, CR3, ARW, RAF, DNG, …), JPG, TIFF, PNG.
+   RAW geeft verreweg het beste resultaat. Een camera-JPG van een oranje negatief heeft vaak
+   het rode kanaal afgekapt (de app waarschuwt dan); fotografeer je toch in JPG, zet dan de
+   witbalans handmatig op de filmrand en belicht lager.
+   *Sorteren* (keuzelijst): op volgorde van toevoegen, op naam of op bestandstype (eerst RAW,
+   dan JPG/TIFF/PNG). De editor gebruikt dezelfde volgorde.
 2. **Bewerken** – per foto: links het negatief, rechts het positief.
    - **Auto crop** zoekt het beeldvlak binnen filmrand/houder; het kader is met de muis bij te stellen.
    - **Pipet** (sneltoets `P`): klik op onbelichte film (oranje rand) om de filmbasis/witbalans te zetten.

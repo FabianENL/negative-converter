@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from .. import processing as proc
-from ..imageio import full_size, load_full, load_working
+from ..imageio import bitmap_clipped, full_size, is_raw, load_full, load_working
 from .canvas import ImageCanvas
 from .curve_widget import CurveEditor
 from .filmstrip import FilmStrip
@@ -1210,12 +1210,33 @@ class EditorView(QWidget):
         self._check_exposure()
 
     def _check_exposure(self):
+        if not is_raw(self._current_path()):
+            self._check_bitmap_clipping()
+            return
         frac = proc.saturated_fraction(self._rot_img, self.s.crop)
         if frac > 0.002:
             self.status_lbl.setText(
                 f"<span style='color:#e8a33d'>⚠ {frac:.1%} van het beeld is overbelicht in de scan "
                 "(wit in het negatief, zwart in het positief). Die informatie is verloren; "
                 "fotografeer het negatief korter belicht.</span>")
+
+    def _check_bitmap_clipping(self):
+        """JPG/TIFF: staat een kleurkanaal op het maximum (afgekapt)? Bij camera-JPG's van
+        een oranje negatief gebeurt dat vaak met rood (camera-witbalans + licht belicht).
+        Die informatie is dan weg: kleuren kunnen niet kloppen."""
+        c = proc.apply_crop(self._rot_img, self.s.crop)[::2, ::2]
+        frac = bitmap_clipped(c)
+        names = [n for n, f in zip(("rood", "groen", "blauw"), frac) if f > 0.02]
+        if not names:
+            return
+        worst = float(frac.max())
+        what = " en ".join(names)
+        self.status_lbl.setText(
+            f"<span style='color:#e8a33d'>⚠ In deze JPG/TIFF is het kanaal {what} in "
+            f"{worst:.0%} van het beeld afgekapt (op het maximum). Die kleurinformatie zit niet "
+            "meer in het bestand, dus de kleuren kunnen niet kloppen.<br>Gebruik de RAW als die "
+            "er is. Fotografeer je in JPG: zet de witbalans handmatig op de filmrand (of de lege "
+            "lichtbron) en belicht lager, zodat de filmrand ruim onder wit blijft.</span>")
 
     def _update_rot_img(self):
         """Werkbeeld in de huidige draaiing + wat 100% (1:1 met het origineel) is."""
