@@ -24,6 +24,8 @@ rechts positief) → exporteren.
   beperkingen), doe een voorstel, en bouw het als hij dat wil.
 - Perfectie op auto-crop is níet nodig ("een klein lijntje is prima") — handmatig bijstellen
   moet wel altijd kunnen.
+- **De .exe alleen bouwen als hij erom vraagt** (niet automatisch na elke feature).
+  Committen/pushen ook alleen op verzoek ("commit en push maar").
 - Hij herstart de app zelf; na wijzigingen kun je hem starten met
   `Start-Process .\.venv\Scripts\pythonw.exe -ArgumentList main.py,test_scans`.
 
@@ -51,8 +53,9 @@ python -m venv .venv
 .\.venv\Scripts\python.exe main.py              # of: main.py test_scans  (map direct importeren)
 .\.venv\Scripts\python.exe tests\test_processing.py   # synthetisch negatief, geen scans nodig
 .\.venv\Scripts\python.exe tests\test_live.py         # live mode: map-detectie met nep-tijd
-.\.venv\Scripts\python.exe tests\test_sidecar.py      # bewerkingen opslaan/laden
+.\.venv\Scripts\python.exe tests\test_store.py        # bewerkingen opslaan/laden (database)
 .\.venv\Scripts\python.exe tests\test_imageio.py      # JPG/TIFF-inleesroute
+.\.venv\Scripts\python.exe tests\test_templates.py    # templates
 ```
 
 UI headless testen: `QT_QPA_PLATFORM=offscreen` (screenshots via `win.grab()`; tekst wordt
@@ -88,16 +91,19 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 | `main.py` | Start, donker Fusion-thema, `QSettings`-organisatie |
 | `negconv/imageio.py` | RAW/bitmap inlezen, thumbnails, `full_size()` |
 | `negconv/processing.py` | Alle beeldverwerking (pure numpy/OpenCV, geen Qt) + `EditSettings` |
-| `negconv/sidecar.py` | Bewerkingen bewaren: `<foto>.negconv.json` naast de foto (geen Qt) |
+| `negconv/store.py` | Bewerkingen bewaren: `bewerkingen.db` (SQLite) in de programmamap (geen Qt) |
+| `negconv/sidecar.py` | Instellingen ↔ dict (JSON), `is_edited`; oude `.negconv.json` lezen (migratie) |
+| `negconv/templates.py` | Templates: instellingen zonder filmbasis/uitsnede, `templates.json` in de programmamap (geen Qt) |
 | `negconv/live.py` | Live mode zonder Qt: nieuwe bestanden in een map herkennen (`LiveFolder.scan`) |
 | `negconv/export.py` | Export op volle resolutie (JPG 8-bit / TIFF 16-bit) |
 | `negconv/ui/main_window.py` | Stack import ↔ editor; `EditSettings` per pad, laden/automatisch opslaan (`settings_for`, `save_all`) |
-| `negconv/ui/import_view.py` | Importscherm met thumbnails (achtergrondthreads) |
+| `negconv/ui/import_view.py` | Importscherm: mappen als tegels (openen/omhoog/padbalk), thumbnails, sorteren |
 | `negconv/ui/editor_view.py` | Bewerkscherm, undo/redo, 1:1-detail, export-flow |
 | `negconv/ui/filmstrip.py` | Filmstrook onderin de editor (negatieven, klik = openen) |
 | `negconv/ui/curve_widget.py` | Tooncurve-editor (punten slepen, histogram, RGB/R/G/B) |
 | `negconv/ui/canvas.py` | Beeldweergave: crop-kader slepen, pipet, zoom/pan, 1:1-detailoverlay |
 | `negconv/ui/export_dialog.py` | Exportdialoog + `ExportThread` |
+| `negconv/ui/roll_dialog.py` | Venster "Nieuwe filmrol" (naam, locatie, template) |
 | `negconv/ui/live_watcher.py` | Qt-schil om `LiveFolder`: scannen (500 ms + QFileSystemWatcher) → signals |
 | `negconv/ui/workers.py` | `TaskRunner` (QThreadPool → signals) |
 
@@ -186,12 +192,29 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 
 ## UI-gedrag (zoals de gebruiker het wil)
 
+- **Mappen op het importscherm** (`import_view`): een toegevoegde map wordt níet platgeslagen.
+  Je ziet de foto's direct in die map plus een **maptegel per submap** ("naam · N foto's + M
+  mappen"; alleen submappen waar ergens foto's in zitten, `has_photos`). Dubbelklik = openen,
+  **↑ Omhoog** / Backspace / klikbare **padbalk** ("Alles › rol › jpgs") = terug. "Alles" =
+  wat je hebt toegevoegd (losse bestanden + mappen, `_roots`). Eén map aan een leeg overzicht
+  toevoegen opent hem meteen. **"Start bewerken" neemt alleen de foto's van de map die je
+  bekijkt** (`paths()`, geen submappen); terug uit de editor = zelfde map. "Verwijder
+  selectie" binnen een map verbergt alleen (`_excluded`), bestanden blijven staan.
+  Mappen staan vooraan (op naam), foto's volgens de sortering.
 - **Sorteren** op het importscherm (keuzelijst, onthouden in `QSettings` `import/sort`):
   Toegevoegd / Naam / Bestandstype (`import_view.sort_key`: eerst RAW, dan JPG, TIFF, PNG;
   binnen een type op naam). Nieuwe foto's vallen direct op hun plek; selectie blijft. De
   editor en filmstrook krijgen dezelfde volgorde (`import_view.paths()`).
 - Crop-kader in het negatief: randen/hoeken slepen, binnenin slepen = verplaatsen (alleen
   als niet ingezoomd). Auto crop / Hele beeld / 90° draaien / alle foto's 180°.
+- **Spiegelen** (sectie Uitsnede, import én live): ⇆ links/rechts, ⇅ boven/onder, "Alle foto's
+  spiegelen" (⇆, één Ctrl+Z voor alle). Eén veld `EditSettings.flip`: horizontaal spiegelen
+  **ná** het draaien (`processing.oriented(img, rotation, flip)`), zodat ⇆ altijd het
+  schermbeeld spiegelt. ⇅ = flip + 180°. Met flip aan draait `_rotate` de opgeslagen
+  draaiing andersom (anders draait het schermbeeld de verkeerde kant op). Uitsnede gaat mee
+  (`mirror_crop`). Overal waar eerst `rotated()` stond nu `oriented()` (werkbeeld, 1:1-view
+  zonder kopie, export, filmstrook). Getest: positief, 1:1 en export (volle resolutie) zijn
+  pixel voor pixel het gespiegelde origineel; `test_mirror_and_rotate_geometry`.
 - **Zoom**: scrollen rond de muis; dubbelklik = 100% ↔ passend; slepen/middelste knop =
   verschuiven. **100% = 1 pixel van het origineel per schermpixel** (gecorrigeerd voor
   Windows-schaling). Voorbij het werkbeeld laadt de editor de volle resolutie van de huidige
@@ -223,7 +246,7 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
   dan draait één Ctrl+Z vanaf elke foto de actie overal terug. Rechtsklik op de curve zelf
   = punt verwijderen, daarom zit het menu op de kanaalknoppen.
 - **Filmstrook** onder de beelden (`FilmStrip`, import én live): alle foto's als negatief
-  (ingebouwde JPEG uit de RAW, ~0,03 s per stuk; koud van schijf ~0,2 s), gedraaid zoals in
+  (ingebouwde JPEG uit de RAW, ~0,01–0,03 s per stuk; 65 stuks ~0,75 s), gedraaid zoals in
   de editor; klik = die foto, scrollwiel = horizontaal scrollen, huidige foto oranje omrand
   en in het midden. Geen toetsenbordfocus (PageUp/PageDown blijven werken). Bijgewerkt via
   `_sync_strip()` (vanuit `_update_title`, draaien en undo); verborgen bij lege wachtrij.
@@ -234,26 +257,51 @@ tekst met ⚠/σ e.d. print (Windows-console is cp1252).
 
 ## Bewerkingen bewaren (tussen sessies)
 
-- **Opslagbestand naast de foto** (`negconv/sidecar.py`): `DSC08570.ARW.negconv.json` (volledige
-  naam, dus RAW en JPG met dezelfde naam elk een eigen bestand). JSON met `version` en
-  `settings` (alle `EditSettings`-velden). Gekozen boven een centrale opslag in AppData: reist
-  mee met de map, zoals `.xmp` bij Lightroom/darktable. Foto zelf wordt nooit aangeraakt.
-- **Alleen bewerkte foto's** krijgen een bestand (`is_edited`): uitsnede/filmbasis tellen
+- **Eén database in de programmamap** (`negconv/store.py`, `EditStore`): `bewerkingen.db`
+  (SQLite) naast de .exe, of in de projectmap bij starten vanuit de broncode
+  (`store.data_dir()`; niet schrijfbaar, bv. Program Files → `%APPDATA%\NegativeConverter`;
+  tests: `NEGCONV_DATA_DIR`). **Gebruiker wil uitdrukkelijk géén bestanden naast de foto's**
+  (eerdere versie schreef per foto `<foto>.negconv.json`; afgeschaft).
+- Eén rij per bewerkte foto: sleutel = volledig pad (normcase), plus naam + bestandsgrootte:
+  niet gevonden op pad → op naam+grootte (alleen als eenduidig) en dan op het nieuwe pad
+  opgeslagen. Zo blijven bewerkingen bewaard als de map verplaatst/hernoemd wordt.
+- **Oude `.negconv.json` naast foto's** worden bij het openen van die foto overgenomen en
+  weggehaald (`_migrate_legacy`; `sidecar.py` leest ze alleen nog). Templates uit
+  `%APPDATA%\NegativeConverter\templates.json` worden eenmalig naar de programmamap gekopieerd.
+- **Alleen bewerkte foto's** krijgen een rij (`sidecar.is_edited`): uitsnede/filmbasis tellen
   alleen als ze zelf gekozen zijn (`crop_manual`, `base_source` "picked"/"copied"); alleen
-  bekijken (auto crop + auto filmbasis) geeft geen bestand. Alles terug naar standaard →
-  bestand wordt weggehaald. "Filmbasis → alle foto's" met een automatische filmbasis zet de
-  andere foto's op `"copied"` (anders zou die keuze niet bewaard worden).
-- **Laden**: `MainWindow.settings_for(path)` (geheugen → opslagbestand → standaard).
-  Onbekende sleutels negeren, ontbrekende/kapotte waarden = standaard, kapot bestand = negeren.
-- **Opslaan**: timer elke 1 s (`save_all`) vergelijkt `to_dict(settings)` met wat er op schijf
-  staat — zo hoeft geen enkele plek die iets wijzigt (schuif, undo, op alle foto's…) eraan te
-  denken. Ook bij sluiten en terug naar import. Atomisch (`.tmp` + `os.replace`). Map niet
-  schrijfbaar → één melding per foto in de statusregel.
+  bekijken geeft niets. Alles terug naar standaard → rij weg. "Filmbasis → alle foto's" met
+  een automatische filmbasis zet de andere foto's op `"copied"`.
+- **Laden**: `MainWindow.settings_for(path)` (geheugen → database → standaard). Kapotte
+  waarden → standaard (`sidecar.from_dict`).
+- **Opslaan**: timer elke 1 s (`save_all`) vergelijkt `to_dict(settings)` met wat er
+  opgeslagen is — geen enkele plek die iets wijzigt hoeft eraan te denken. Ook bij sluiten
+  en terug naar import. Fout → één melding per foto in de statusregel.
 - **Undo-geschiedenis wordt níet bewaard**, alleen de eindtoestand.
-- Live mode: "naar prullenbak" neemt het opslagbestand mee (en terugzetten ook). De watcher
-  ziet `.json` niet als foto (alleen ondersteunde extensies).
-- Headless UI-tests met `EditorView` los schrijven niets (opslaan zit in `MainWindow`); tests
-  met `MainWindow` op een kopie in een tijdelijke map draaien, niet op `test_scans/`.
+- `bewerkingen.db` en `templates.json` staan in `.gitignore`.
+- Tests met `MainWindow` (of templates): `NEGCONV_DATA_DIR` op een tijdelijke map zetten,
+  anders schrijven ze in de echte programmamap. Op Windows de database `close()`n vóór het
+  opruimen van een tijdelijke map.
+
+## Templates
+
+- Bovenbalk (beide modussen): **Template: [keuzelijst] [Toepassen] [⋯]**. *Toepassen* =
+  gekozen template in één klik op de huidige foto (grijs bij "Geen"). Keuzelijst = actief template
+  ("Geen" of naam; onthouden in `QSettings` `templates/active`). ⋯-menu: opslaan als nieuw
+  (naam via dialoog, bestaande naam → vraagt overschrijven), gekozen overschrijven, toepassen
+  op deze foto, op alle foto's (één Ctrl+Z voor alle, undo-groep), verwijderen.
+- Inhoud = alle `EditSettings` **behalve filmbasis en uitsnede** (`templates.EXCLUDED`:
+  crop, crop_manual, film_base, base_source). Gebruiker vroeg "alles behalve filmbasis";
+  uitsnede er bewust ook uit (verschilt per frame, film schuift door). Draaien/spiegelen
+  gaan wél mee; verandert de oriëntatie bij toepassen, dan rekent `reorient_crop` de
+  uitsnede om (zelfde stuk negatief).
+- **Live mode**: actief template wordt in `live_add` op elke nieuwe foto toegepast en heeft
+  voorrang op "Instellingen overnemen" (dat vinkje wordt grijs zolang er een template is).
+- Opslag: `negconv/templates.py` `TemplateStore`, `templates.json` in de programmamap
+  (`store.data_dir()`, naast `bewerkingen.db`), atomisch geschreven; kapotte waarden →
+  standaard. Een oud bestand in `%APPDATA%\NegativeConverter\` wordt eenmalig overgenomen.
+- Tests die de editor maken gebruiken de échte store: zet `NEGCONV_DATA_DIR` op een
+  tijdelijke map als de test templates opslaat.
 
 ## Live mode
 
@@ -266,7 +314,7 @@ nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto
 - **Vinkje "Instellingen overnemen"** (bovenbalk, live, standaard **uit**, `live/inherit`):
   nieuwe foto krijgt de bewerkingen van de huidige foto (of van de laatst uit de wachtrij
   gehaalde, `_live_template`). Niet: uitsnede (per foto auto); filmbasis alleen als die met
-  de pipet gekozen is.
+  de pipet gekozen is. Uitgeschakeld zolang er een template actief is (zie Templates).
 - **RAW+JPG met dezelfde naam → alleen de RAW.** Een JPG wacht 4 s (`JPG_GRACE_S`) of er een
   RAW bijkomt; komt de RAW later alsnog, dan vervangt die de JPG in de wachtrij (`replace`).
 - Nieuwe foto's achteraan in de wachtrij. **Vinkje "Automatisch naar nieuwe foto"** (bovenbalk,
@@ -289,6 +337,40 @@ nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto
   ongedaan te maken, dan gaat Ctrl+Z verder met verwijderingen.
   Valkuil: de achtergrondlader kan falen als je een foto verwijdert terwijl hij laadt; die
   laadfout (`_errors`) wordt bij terugzetten gewist.
+- **Filmrol** (optioneel, knop "🎞 Nieuwe filmrol…" in live mode, `ui/roll_dialog.py`):
+  venster met datum, film (keuzelijst met geschiedenis, `roll/films`), vinkje verlopen, eigen
+  tekst → naam `<dd-mm-jjjj> <film> verlopen <tekst>` (`live.roll_name`, gebruikersformaat:
+  **dag-maand-jaar**, uitdrukkelijk gevraagd — sorteert in Verkenner dus niet op datum; naam
+  blijft zelf aan te passen), locatie (`roll/location`) en template (`roll/template`).
+  Maakt `<locatie>/<naam>/scans` en `/export` (`live.Roll`; bestaande map = erbij zetten).
+  De live-map blijft de bron: elke nieuwe foto wordt **direct na detectie** naar `scans`
+  verplaatst (`LiveFolder.move_to`, `live.move_into`: hernoemen, andere schijf = kopiëren +
+  wissen; op slot → kopie weg en volgende scan opnieuw). JPG naast een RAW gaat mee.
+  Met filmrol is dezelfde naam later opnieuw = nieuwe foto (bestand is weg uit de live-map).
+  Export standaard naar `<rol>/export`, prullenbak in `<rol>/prullenbak`. Nieuwe rol =
+  wachtrij sluiten zonder export (bestanden + bewerkingen blijven in de oude rol, gebruiker
+  wilde dat zo), verwijder-geschiedenis en "Instellingen overnemen"-bron leeg, gekozen
+  template wordt het actieve. **Alle foto's die al in `scans` staan komen in de wachtrij**
+  (`MainWindow._on_roll_started` → `editor.live_load`, met hun eigen bewerkingen; template
+  alleen op nieuwe foto's) — gebruiker: "wachtrij of niet, alle foto's uit die rol moeten er
+  staan". Live-knoppen + rolnaam staan in een **tweede rij** (`live_bar_w`, alleen live/rol; rolnaam ingekort tot `LIVE_LABEL_MAX` 420 px): alles in één rij was ~2200 px
+  en maakte het venster breder dan het scherm (nu beide rijen ~1200 px).
+  Getest: `tests/test_live.py` + end-to-end met echte ARW's.
+- **Bestaande filmrol openen** (gewoon mapvenster, `roll_dialog.choose_roll`; gebruiker wilde
+  géén lijst met recente rollen). Wie `scans`/`export` zelf kiest krijgt de rol erboven
+  (`Roll.from_folder`). Twee plekken:
+  - *Live mode*, knop "Filmrol openen…": verder scannen in die rol (zelfde als nieuwe rol:
+    wachtrij sluiten na bevestiging, alle foto's uit `scans` in de wachtrij; actief template
+    blijft). Map zonder `scans` → vragen of
+    hij een rol moet worden.
+  - *Importscherm*, knop "🎞 Filmrol openen…": foto's uit `scans` (`Roll.photos`: op naam,
+    RAW+JPG → alleen RAW) direct in de editor (`MainWindow._open_roll`, `editor.set_roll`),
+    rolnaam bovenin, export standaard naar `<rol>/export`. Geen `scans` → melding.
+    Knop **"● Live mode aan…"** (alleen bij een geopende rol, niet live): tether-map kiezen
+    (venster begint bij de laatste live-map, `live/folder`) → `editor.start_live(map, rol)`:
+    alle foto's van de rol in de wachtrij, op dezelfde foto blijven staan, nieuwe foto's naar
+    `scans`. `scans`/`export` van de rol als live-map kiezen wordt geweigerd; `LiveFolder`
+    verplaatst sowieso niet als `move_to` gelijk is aan de live-map (anders eindeloze lus).
 - Terug naar import = live mode stoppen (vraagt bevestiging als de wachtrij niet leeg is).
 - Getest: `tests/test_live.py` (logica) en end-to-end met echte ARW's (kopiëren in een
   tijdelijke map, export, lege wachtrij, nieuwe foto daarna).
@@ -311,6 +393,11 @@ nieuwe foto's"). Bedoeld voor tethered fotograferen: de camera-software zet foto
   press: houd daar rekening mee bij aan/uit-klikgedrag.
 - Undo-snapshots van een foto die nog niet geladen was hebben `crop`/`film_base` = None
   ("nog niet bepaald"). `_step` bepaalt die daarna opnieuw (anders crash in `apply_crop`).
+- **`QTest.qWait` houdt de GIL vast**: achtergrondtaken (miniaturen, laden) komen dan
+  nauwelijks aan bod (65 miniaturen > 8 s i.p.v. 0,75 s). Lijkt op een hangende app, is het
+  niet. Voor timing/"laadt het"-tests de echte event-loop gebruiken: `app.exec()` met
+  `QTimer.singleShot(...)`. (Eerdere notitie "koud van schijf ~0,2 s per miniatuur" kwam
+  hiervandaan.)
 - `QAction.triggered` geeft een bool mee: in lambda's met standaardargumenten
   (`lambda a=attr: …`) komt die anders in `a` terecht. Gebruik `lambda _checked=False: …`.
 
@@ -322,7 +409,8 @@ kleurcorrectie C/M/Y/B (blokjes),
 puntcurves RGB + per kanaal,
 verzadiging, kleurruis, belichting/contrast, undo/redo, zoom tot 1:1, export, waarschuwing
 bij overbelichting, live mode (map volgen, wachtrij, RAW boven JPG), filmstrook,
-bewerkingen bewaren tussen sessies (opslagbestand naast de foto), .exe (PyInstaller).
+bewerkingen bewaren tussen sessies (database in de programmamap), .exe (PyInstaller),
+spiegelen, templates (ook automatisch in live mode), filmrol in live mode (mappen scans/export).
 
 Nog niet gedaan / ideeën (niet toegezegd, eerst met de gebruiker afstemmen):
 - .exe testen op een schone Windows-machine (zonder Python); eventueel een icoon en een

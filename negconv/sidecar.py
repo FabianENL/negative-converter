@@ -1,9 +1,8 @@
-"""Bewerkingen bewaren tussen sessies: een klein JSON-bestand naast de foto.
+"""Bewerkingen omzetten naar/van een dict (JSON) en oude opslagbestanden lezen.
 
-DSC08570.ARW -> DSC08570.ARW.negconv.json (volledige naam, zodat een RAW en JPG met
-dezelfde naam elk hun eigen bestand hebben). De foto zelf wordt nooit aangeraakt.
-Alleen foto's die echt bewerkt zijn krijgen een bestand; alleen bekijken niet (dan zijn
-uitsnede en filmbasis automatisch bepaald en worden ze de volgende keer opnieuw bepaald).
+Opslaan gebeurt centraal in negconv/store.py (één database in de programmamap). Een eerdere
+versie schreef per foto een <foto>.negconv.json naast de foto; die worden alleen nog gelezen
+om ze over te nemen (store.EditStore._migrate_legacy) en daarna weggehaald.
 """
 from __future__ import annotations
 
@@ -82,19 +81,3 @@ def load(photo_path: str) -> EditSettings | None:
     if not isinstance(d, dict) or not isinstance(d.get("settings"), dict):
         return None
     return from_dict(d["settings"])
-
-
-def save(photo_path: str, s: EditSettings) -> None:
-    """Schrijven als er iets bewerkt is, anders een oud bestand weghalen. OSError bij
-    een map waarin niet geschreven kan worden."""
-    path = sidecar_path(photo_path)
-    if not is_edited(s):
-        if os.path.exists(path):
-            os.remove(path)
-        return
-    data = {"app": "Negative Converter", "version": VERSION,
-            "photo": os.path.basename(photo_path), "settings": to_dict(s)}
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1)
-    os.replace(tmp, path)  # in één keer: nooit een half geschreven bestand

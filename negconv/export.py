@@ -34,7 +34,7 @@ def export_photo(path: str, settings: proc.EditSettings, out_dir: str, formats,
     """Rendert één foto op volle resolutie en schrijft de gekozen formaten."""
     s = replace(settings)
     # Witpunt e.d. op het werkbeeld bepalen, net als de preview, zodat het resultaat gelijk is
-    work = proc.rotated(load_working(path), s.rotation)
+    work = proc.oriented(load_working(path), s.rotation, s.flip)
     if s.crop is None:
         s.crop = proc.auto_crop(work)
     if s.film_base is None:
@@ -42,7 +42,7 @@ def export_photo(path: str, settings: proc.EditSettings, out_dir: str, formats,
     pp = proc.positive_params(work, s.crop, s.film_base, s.auto_balance)
     del work
 
-    full = proc.apply_crop(proc.rotated(load_full(path), s.rotation), s.crop)
+    full = proc.apply_crop(proc.oriented(load_full(path), s.rotation, s.flip), s.crop)
     out = np.empty(full.shape, np.float32)
     h, w = full.shape[:2]
     rows = max(CHUNK_ROWS, 4 * proc.positive_pad(s))  # grote marge (helderheid): grotere stroken

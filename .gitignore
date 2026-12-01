@@ -4,3 +4,8 @@ __pycache__/
 build/
 dist/
 test_scans/
+
+# opslag van de app zelf (programmamap)
+bewerkingen.db
+bewerkingen.db-journal
+templates.json

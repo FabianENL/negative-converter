@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import QAbstractItemView, QListWidget, QListWidgetItem
 
 from ..imageio import load_thumbnail
+from ..processing import oriented
 from .canvas import numpy_to_qimage
 from .workers import TaskRunner
 
@@ -52,7 +53,7 @@ class FilmStrip(QListWidget):
         self.itemClicked.connect(lambda it: self.photoClicked.emit(self.row(it)))
 
         self._paths: list[str] = []
-        self._rots: list[int] = []
+        self._rots: list[tuple[int, bool]] = []  # (draaiing, gespiegeld)
         self._arrays: dict[str, np.ndarray] = {}    # geladen thumbnails (ongedraaid)
         self._pending: set[str] = set()
         self._loader = TaskRunner(max_threads=2, parent=self)
@@ -63,10 +64,10 @@ class FilmStrip(QListWidget):
         self._placeholder = QIcon(pm)
 
     # ------------------------------------------------------------------ publiek
-    def set_photos(self, items: list[tuple[str, int]], current: int):
-        """items: (pad, draaiing) per foto in volgorde; current: index van de huidige foto."""
-        paths = [p for p, _ in items]
-        rots = [r % 4 for _, r in items]
+    def set_photos(self, items: list[tuple[str, int, bool]], current: int):
+        """items: (pad, draaiing, gespiegeld) per foto in volgorde; current: huidige foto."""
+        paths = [p for p, _, _ in items]
+        rots = [(r % 4, bool(f)) for _, r, f in items]
         if paths != self._paths:
             self._rebuild(paths, rots)
         elif rots != self._rots:
@@ -105,7 +106,8 @@ class FilmStrip(QListWidget):
         arr = self._arrays.get(self._paths[i])
         if arr is None:
             return
-        img = np.rot90(arr, self._rots[i]) if self._rots[i] else arr
+        rot, flip = self._rots[i]
+        img = oriented(arr, rot, flip)
         self.item(i).setIcon(QIcon(QPixmap.fromImage(numpy_to_qimage(img))))
 
     def _on_loaded(self, path, arr):

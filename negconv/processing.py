@@ -17,6 +17,7 @@ FULL_CROP: Crop = (0.0, 0.0, 1.0, 1.0)
 @dataclass
 class EditSettings:
     rotation: int = 0                 # aantal keer 90° tegen de klok in (np.rot90 k)
+    flip: bool = False                # horizontaal gespiegeld, ná het draaien (zie oriented)
     crop: Crop | None = None          # None = nog automatisch bepalen
     crop_manual: bool = False         # uitsnede zelf ingesteld (telt als bewerking bij opslaan)
     film_base: tuple[float, float, float] | None = None  # lineaire RGB van de filmbasis
@@ -73,6 +74,33 @@ def color_to_display(rgb) -> tuple[int, int, int]:
 def rotated(img: np.ndarray, k: int) -> np.ndarray:
     k %= 4
     return np.ascontiguousarray(np.rot90(img, k)) if k else img
+
+
+def oriented(img: np.ndarray, rotation: int, flip: bool, copy: bool = True) -> np.ndarray:
+    """Beeld zoals in de editor: eerst draaien, dan (optioneel) horizontaal spiegelen.
+    Spiegelen ná draaien: de spiegelknop werkt dan altijd zoals je het op het scherm ziet.
+    copy=False geeft een view (geen geheugen; voor het grote 1:1-beeld)."""
+    k = rotation % 4
+    out = np.rot90(img, k) if k else img
+    if flip:
+        out = out[:, ::-1]
+    return np.ascontiguousarray(out) if copy and (k or flip) else out
+
+
+def mirror_crop(crop: Crop, horizontal: bool = True) -> Crop:
+    """Uitsnede mee spiegelen: links/rechts (horizontal) of boven/onder."""
+    x0, y0, x1, y1 = crop
+    return (1 - x1, y0, 1 - x0, y1) if horizontal else (x0, 1 - y1, x1, 1 - y0)
+
+
+def reorient_crop(crop: Crop, rot0: int, flip0: bool, rot1: int, flip1: bool) -> Crop:
+    """Uitsnede van oriëntatie (rot0, flip0) naar (rot1, flip1) omrekenen, zodat hij
+    hetzelfde stuk van het negatief blijft omvatten (zie oriented)."""
+    if flip0:
+        crop = mirror_crop(crop, True)
+    crop = rotate_crop(crop, -rot0)  # terug naar het ongedraaide beeld
+    crop = rotate_crop(crop, rot1)
+    return mirror_crop(crop, True) if flip1 else crop
 
 
 def rotate_crop(crop: Crop, delta: int) -> Crop:

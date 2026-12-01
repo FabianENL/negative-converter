@@ -9,7 +9,8 @@ from dataclasses import dataclass, fields, replace
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
+    QInputDialog, QLabel,
     QMenu, QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget,
 )
@@ -23,11 +24,14 @@ from .canvas import ImageCanvas
 from .curve_widget import CurveEditor
 from .filmstrip import FilmStrip
 from ..export import output_paths
-from ..live import move_to_trash, restore_from_trash
+from ..live import Roll, move_to_trash, restore_from_trash
+from .roll_dialog import RollDialog, choose_roll
+from ..templates import TemplateStore, apply_template
 from .export_dialog import ExportDialog, ExportThread
 from .workers import TaskRunner
 
 CACHE_SIZE = 6
+LIVE_LABEL_MAX = 420  # px; langere rolnaam (tweede rij) wordt ingekort met "…"
 UNDO_LIMIT = 100
 MERGE_SECONDS = 1.0  # snelle opeenvolgende wijzigingen van hetzelfde soort = één stap
 
@@ -429,9 +433,20 @@ BASIC_SLIDERS = {
 BASIC_ATTRS = [a for group in BASIC_SLIDERS.values() for a, *_ in group]
 
 
+def _mirror_settings(s: proc.EditSettings, horizontal: bool):
+    """Spiegelen in de weergave. Verticaal = horizontaal spiegelen + 180° draaien."""
+    s.flip = not s.flip
+    if not horizontal:
+        s.rotation = (s.rotation + 2) % 4
+    if s.crop is not None:
+        s.crop = proc.mirror_crop(s.crop, horizontal)
+
+
 class EditorView(QWidget):
     backRequested = Signal()
     exportTargets = Signal(list)  # bestanden die de export gaat schrijven (live mode negeert ze)
+    rollStarted = Signal(object)  # live mode: filmrol (live.Roll) gestart of geopend
+    liveForRollRequested = Signal(object)  # geopende rol (live.Roll): live mode aanzetten
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -501,6 +516,7 @@ class EditorView(QWidget):
         self.live_lbl.setStyleSheet("color: #e0a030; font-weight: 600; padding: 0 8px;")
         self.live_lbl.hide()
         self.live_folder: str | None = None
+        self.roll: Roll | None = None  # live mode: actieve filmrol (optioneel)
         self.undo_btn = QPushButton("↶  Ongedaan maken")
         self.redo_btn = QPushButton("↷  Opnieuw")
         self.undo_btn.setToolTip("Ctrl+Z")
@@ -508,10 +524,40 @@ class EditorView(QWidget):
         self.undo_btn.clicked.connect(self.undo)
         self.redo_btn.clicked.connect(self.redo)
         top = QHBoxLayout()
+        # tweede rij, alleen in live mode of bij een filmrol: anders werd de bovenbalk
+        # (en dus het venster) breder dan het scherm
+        live_bar = QHBoxLayout()
+        live_bar.setContentsMargins(0, 0, 0, 0)
+        self.live_bar_w = QWidget()
+        self.live_bar_w.setLayout(live_bar)
+        self.live_bar_w.hide()
         top.addWidget(back_btn)
         top.addWidget(self.undo_btn)
         top.addWidget(self.redo_btn)
-        top.addWidget(self.live_lbl)
+        live_bar.addWidget(self.live_lbl)
+        self.roll_btn = QPushButton("🎞  Nieuwe filmrol…")
+        self.roll_btn.setToolTip(
+            "Live mode: nieuwe rol starten. Maakt een map met 'scans' en 'export';\n"
+            "nieuwe foto's worden direct naar 'scans' verplaatst, export gaat naar 'export'.\n"
+            "Foto's die nog in de wachtrij staan worden gesloten (blijven in hun map).")
+        self.roll_btn.clicked.connect(self._new_roll)
+        self.roll_btn.hide()
+        live_bar.addWidget(self.roll_btn)
+        self.roll_open_btn = QPushButton("Filmrol openen…")
+        self.roll_open_btn.setToolTip(
+            "Live mode: verder scannen in een bestaande rol (kies de map van de rol).\n"
+            "Nieuwe foto's gaan dan naar 'scans' van die rol, export naar 'export'.")
+        self.roll_open_btn.clicked.connect(self._open_roll)
+        self.roll_open_btn.hide()
+        live_bar.addWidget(self.roll_open_btn)
+        self.live_on_btn = QPushButton("●  Live mode aan…")
+        self.live_on_btn.setStyleSheet("color: #e0a030; font-weight: 600;")
+        self.live_on_btn.setToolTip(
+            "Verder scannen in deze filmrol: kies de map waar de camera-software in schrijft.\n"
+            "Nieuwe foto's daarin gaan direct naar 'scans' van deze rol.")
+        self.live_on_btn.clicked.connect(lambda: self.liveForRollRequested.emit(self.roll))
+        self.live_on_btn.hide()
+        live_bar.addWidget(self.live_on_btn)
         self.auto_next_chk = QCheckBox("Automatisch naar nieuwe foto")
         self.auto_next_chk.setToolTip(
             "Live mode: spring naar een nieuwe foto zodra die binnenkomt.\n"
@@ -519,7 +565,7 @@ class EditorView(QWidget):
         self.auto_next_chk.setChecked(QSettings().value("live/auto_next", True, type=bool))
         self.auto_next_chk.toggled.connect(lambda on: QSettings().setValue("live/auto_next", on))
         self.auto_next_chk.hide()
-        top.addWidget(self.auto_next_chk)
+        live_bar.addWidget(self.auto_next_chk)
         self.inherit_chk = QCheckBox("Instellingen overnemen")
         self.inherit_chk.setToolTip(
             "Live mode: een nieuwe foto krijgt de bewerkingen van de foto die je nu bewerkt\n"
@@ -529,7 +575,7 @@ class EditorView(QWidget):
         self.inherit_chk.setChecked(QSettings().value("live/inherit", False, type=bool))
         self.inherit_chk.toggled.connect(lambda on: QSettings().setValue("live/inherit", on))
         self.inherit_chk.hide()
-        top.addWidget(self.inherit_chk)
+        live_bar.addWidget(self.inherit_chk)
         self._live_template: proc.EditSettings | None = None  # laatst bewerkte, uit de wachtrij
         self._group_seq = 0  # "op alle foto's": één Ctrl+Z draait het op alle foto's terug
         # automatisch wisselen naar de nieuwste foto, uitgesteld zolang je bezig bent
@@ -548,13 +594,14 @@ class EditorView(QWidget):
                                   "en uit de wachtrij halen (Delete).\nEr wordt niets echt gewist.")
         self.trash_btn.clicked.connect(self._live_delete)
         self.trash_btn.hide()
-        top.addWidget(self.trash_btn)
+        live_bar.addStretch()
+        live_bar.addWidget(self.trash_btn)
         self.untrash_btn = QPushButton("Verwijderen ongedaan maken")
         self.untrash_btn.setToolTip("Laatst verwijderde foto terugzetten uit de prullenbak, op zijn "
                                     "oude plek in de wachtrij (ook met Ctrl+Z).")
         self.untrash_btn.clicked.connect(self._undo_delete)
         self.untrash_btn.hide()
-        top.addWidget(self.untrash_btn)
+        live_bar.addWidget(self.untrash_btn)
         # verwijderde foto's (live mode): {photo, moved, index, undo, redo, seq}
         self._trash_stack: list[dict] = []
         self._action_seq = 0
@@ -563,7 +610,46 @@ class EditorView(QWidget):
         self.export_btn.setToolTip("Ctrl+E")
         self.export_btn.setStyleSheet("font-weight: 600; padding: 4px 14px;")
         self.export_btn.clicked.connect(self._export)
+        # templates: instellingen (zonder filmbasis/uitsnede) bewaren en toepassen
+        self.templates = TemplateStore()
+        tpl_lbl = QLabel("Template:")
+        self.tpl_box = QComboBox()
+        self.tpl_box.setMinimumWidth(150)
+        self.tpl_box.setToolTip("Actief template. In live mode krijgt elke nieuwe foto dit "
+                                "template automatisch.\nEen template bevat alle instellingen "
+                                "behalve filmbasis en uitsnede.")
+        self.tpl_box.currentIndexChanged.connect(self._on_template_selected)
+        tpl_btn = QToolButton()
+        tpl_btn.setText("⋯")
+        tpl_btn.setToolTip("Template opslaan, toepassen of verwijderen")
+        tpl_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.tpl_menu = QMenu(tpl_btn)
+        self.tpl_act_new = self.tpl_menu.addAction("Huidige instellingen opslaan als template…")
+        self.tpl_act_over = self.tpl_menu.addAction("Gekozen template overschrijven")
+        self.tpl_menu.addSeparator()
+        self.tpl_act_apply = self.tpl_menu.addAction("Toepassen op deze foto")
+        self.tpl_act_all = self.tpl_menu.addAction("Toepassen op alle foto's")
+        self.tpl_menu.addSeparator()
+        self.tpl_act_del = self.tpl_menu.addAction("Gekozen template verwijderen…")
+        self.tpl_act_new.triggered.connect(lambda _checked=False: self._tpl_save_new())
+        self.tpl_act_over.triggered.connect(lambda _checked=False: self._tpl_overwrite())
+        self.tpl_act_apply.triggered.connect(lambda _checked=False: self._tpl_apply(False))
+        self.tpl_act_all.triggered.connect(lambda _checked=False: self._tpl_apply(True))
+        self.tpl_act_del.triggered.connect(lambda _checked=False: self._tpl_delete())
+        self.tpl_menu.aboutToShow.connect(self._update_tpl_menu)
+        tpl_btn.setMenu(self.tpl_menu)
+        top.addSpacing(10)
+        top.addWidget(tpl_lbl)
+        top.addWidget(self.tpl_box)
+        self.tpl_apply_btn = QPushButton("Toepassen")
+        self.tpl_apply_btn.setToolTip("Gekozen template in één klik op deze foto toepassen "
+                                      "(Ctrl+Z = terug).")
+        self.tpl_apply_btn.clicked.connect(lambda: self._tpl_apply(False))
+        top.addWidget(self.tpl_apply_btn)
+        top.addWidget(tpl_btn)
+        top.addSpacing(10)
         top.addWidget(self.export_btn)
+        self._refresh_templates(QSettings().value("templates/active", "", type=str) or None)
 
         # --- beelden
         self.neg_canvas = ImageCanvas("Laden…")
@@ -627,6 +713,16 @@ class EditorView(QWidget):
         rotr_btn.clicked.connect(lambda: self._rotate(-1))
         rot_all_btn = QPushButton("Alle foto's 180° draaien")
         rot_all_btn.clicked.connect(self._rotate_all_180)
+        mirh_btn = QPushButton("⇆  Spiegelen")
+        mirh_btn.setToolTip("Links/rechts spiegelen.")
+        mirh_btn.clicked.connect(lambda: self._mirror(True))
+        mirv_btn = QPushButton("⇅  Spiegelen")
+        mirv_btn.setToolTip("Boven/onder spiegelen.")
+        mirv_btn.clicked.connect(lambda: self._mirror(False))
+        mir_all_btn = QPushButton("Alle foto's spiegelen")
+        mir_all_btn.setToolTip("Alle foto's links/rechts spiegelen, bv. als de hele rol van de "
+                               "verkeerde kant gefotografeerd is (tekst in spiegelbeeld).")
+        mir_all_btn.clicked.connect(self._mirror_all)
         hint = QLabel("Sleep de randen of hoeken van het kader in het negatief om bij te stellen. "
                       "Scrollen = zoomen, dubbelklik = 100% / passend, slepen = verschuiven.")
         hint.setWordWrap(True)
@@ -635,8 +731,11 @@ class EditorView(QWidget):
         gl.addWidget(full_btn, 0, 1)
         gl.addWidget(rotl_btn, 1, 0)
         gl.addWidget(rotr_btn, 1, 1)
-        gl.addWidget(rot_all_btn, 2, 0, 1, 2)
-        gl.addWidget(hint, 3, 0, 1, 2)
+        gl.addWidget(mirh_btn, 2, 0)
+        gl.addWidget(mirv_btn, 2, 1)
+        gl.addWidget(rot_all_btn, 3, 0, 1, 2)
+        gl.addWidget(mir_all_btn, 4, 0, 1, 2)
+        gl.addWidget(hint, 5, 0, 1, 2)
         side.addWidget(Section("Uitsnede", g))
 
         # Kleurcorrectie (C/M/Y/B, zoals een labscanner)
@@ -795,6 +894,7 @@ class EditorView(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 10)
         lay.addLayout(top)
+        lay.addWidget(self.live_bar_w)
         lay.addLayout(body, 1)
 
         QShortcut(QKeySequence(Qt.Key.Key_PageDown), self, lambda: self.show_index(self.index + 1))
@@ -939,10 +1039,130 @@ class EditorView(QWidget):
             if 0 <= j < len(self.photos):
                 self._request(self.photos[j].path)
 
+    # ------------------------------------------------------------------ templates
+    def _active_template(self) -> str | None:
+        return self.tpl_box.currentData()
+
+    def _active_template_values(self) -> dict | None:
+        name = self._active_template()
+        return self.templates.get(name) if name else None
+
+    def _refresh_templates(self, select: str | None):
+        self.tpl_box.blockSignals(True)
+        self.tpl_box.clear()
+        self.tpl_box.addItem("Geen", None)
+        for name in self.templates.names():
+            self.tpl_box.addItem(name, name)
+        i = self.tpl_box.findData(select) if select else 0
+        self.tpl_box.setCurrentIndex(max(i, 0))
+        self.tpl_box.blockSignals(False)
+        self._on_template_selected()
+
+    def _on_template_selected(self, _i=None):
+        name = self._active_template()
+        QSettings().setValue("templates/active", name or "")
+        self.tpl_apply_btn.setEnabled(name is not None)
+        # in live mode heeft een template voorrang op "Instellingen overnemen"
+        self.inherit_chk.setEnabled(name is None)
+        self.inherit_chk.setToolTip(
+            f"Uit: template '{name}' wordt op nieuwe foto's toegepast." if name else
+            "Live mode: een nieuwe foto krijgt de bewerkingen van de foto die je nu bewerkt\n"
+            "(of van de laatst geëxporteerde als de wachtrij leeg is).\n"
+            "Uitsnede wordt per foto automatisch bepaald; filmbasis alleen als die met de pipet\n"
+            "gekozen is.")
+        if name and self.live_folder:
+            self.status_lbl.setText(f"Nieuwe foto's krijgen template '{name}'.")
+
+    def _update_tpl_menu(self):
+        has_tpl = self._active_template() is not None
+        has_photo = bool(self.photos) and self._rot_img is not None
+        self.tpl_act_new.setEnabled(has_photo)
+        self.tpl_act_over.setEnabled(has_tpl and has_photo)
+        self.tpl_act_apply.setEnabled(has_tpl and has_photo)
+        self.tpl_act_all.setEnabled(has_tpl and bool(self.photos))
+        self.tpl_act_del.setEnabled(has_tpl)
+
+    def _tpl_save_new(self):
+        if not self.photos or self._rot_img is None:
+            return
+        name, ok = QInputDialog.getText(
+            self, "Template opslaan", "Naam van het template (bijv. filmsoort):\n"
+            "Alle instellingen behalve filmbasis en uitsnede worden bewaard.")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in self.templates.names() and QMessageBox.question(
+                self, "Template opslaan", f"Template '{name}' bestaat al. Overschrijven?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._tpl_write(name)
+
+    def _tpl_overwrite(self):
+        name = self._active_template()
+        if not name or not self.photos or self._rot_img is None:
+            return
+        if QMessageBox.question(
+                self, "Template overschrijven",
+                f"Template '{name}' vervangen door de instellingen van deze foto?"
+        ) == QMessageBox.StandardButton.Yes:
+            self._tpl_write(name)
+
+    def _tpl_write(self, name: str):
+        try:
+            self.templates.save(name, self.s)
+        except OSError as e:
+            QMessageBox.warning(self, "Template opslaan", f"Opslaan mislukt:\n{e}")
+            return
+        self._refresh_templates(name)
+        self.status_lbl.setText(f"Template '{name}' opgeslagen.")
+
+    def _tpl_apply(self, all_photos: bool):
+        name = self._active_template()
+        values = self._active_template_values()
+        if values is None or not self.photos:
+            return
+        if all_photos:
+            self._group_seq += 1
+            for p in self.photos:
+                self._push_undo(photo=p, group=self._group_seq)
+                apply_template(p.settings, values)
+            self._last_change = (None, None, 0.0)
+            msg = f"Template '{name}' toegepast op {len(self.photos)} foto's. Ctrl+Z = op alle terug."
+        else:
+            if self._rot_img is None:
+                return
+            self._push_undo()
+            apply_template(self.s, values)
+            msg = f"Template '{name}' toegepast."
+        if self._rot_img is not None:
+            self._update_rot_img()
+            self._sync_controls()
+            self._refresh_negative()
+            self._recompute_positive()
+        self._sync_strip()
+        self._update_undo_buttons()
+        self.status_lbl.setText(msg)
+
+    def _tpl_delete(self):
+        name = self._active_template()
+        if not name:
+            return
+        if QMessageBox.question(self, "Template verwijderen",
+                                f"Template '{name}' verwijderen?") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.templates.delete(name)
+        except OSError as e:
+            QMessageBox.warning(self, "Template verwijderen", f"Verwijderen mislukt:\n{e}")
+            return
+        self._refresh_templates(None)
+        self.status_lbl.setText(f"Template '{name}' verwijderd.")
+
     def _sync_strip(self):
         """Filmstrook gelijk houden met de foto's (volgorde, draaiing, huidige)."""
         self.strip.setVisible(bool(self.photos))
-        self.strip.set_photos([(p.path, p.settings.rotation) for p in self.photos], self.index)
+        self.strip.set_photos([(p.path, p.settings.rotation, p.settings.flip)
+                               for p in self.photos], self.index)
 
     def _update_title(self):
         self._sync_strip()
@@ -971,13 +1191,19 @@ class EditorView(QWidget):
         self.backRequested.emit()
 
     # ================================================================== live mode
-    def start_live(self, folder: str):
-        """Editor zonder foto's; MainWindow voegt nieuwe foto's toe met live_add()."""
+    def start_live(self, folder: str, roll: Roll | None = None):
+        """Editor zonder foto's; MainWindow voegt nieuwe foto's toe met live_add().
+        Met roll (live mode aan vanuit een geopende rol): de foto's van de rol in de
+        wachtrij en op dezelfde foto blijven staan."""
+        keep = self._current_path() if roll is not None and self.photos else None
         self.live_folder = folder
-        self.live_lbl.setText("●  LIVE")
-        self.live_lbl.setToolTip(f"Live mode: nieuwe foto's in {folder} komen in de wachtrij.\n"
-                                 "Na exporteren gaat een foto uit de wachtrij.")
+        self.roll = None
+        self._update_live_label()
         self.live_lbl.show()
+        self.live_bar_w.show()
+        self.live_on_btn.hide()
+        self.roll_btn.show()
+        self.roll_open_btn.show()
         self.auto_next_chk.show()
         self.inherit_chk.show()
         self._live_template = None
@@ -987,10 +1213,20 @@ class EditorView(QWidget):
         self.photos = []
         self.index = 0
         self._show_empty()
+        if roll is not None:
+            self._switch_roll(roll, "live: nieuwe foto's gaan naar scans")
+            i = next((k for k, p in enumerate(self.photos) if p.path == keep), None)
+            if i is not None and i != self.index:
+                self.show_index(i)
 
     def stop_live(self):
         self.live_folder = None
+        self.roll = None
         self.live_lbl.hide()
+        self.live_bar_w.hide()
+        self.live_on_btn.hide()
+        self.roll_btn.hide()
+        self.roll_open_btn.hide()
         self.auto_next_chk.hide()
         self.inherit_chk.hide()
         self._live_template = None
@@ -1009,14 +1245,120 @@ class EditorView(QWidget):
         self.neg_canvas.set_image(None)
         self.neg_canvas.set_crop(None)
         self.pos_canvas.set_image(None)
-        self.neg_canvas.set_placeholder(
-            f"Wachten op nieuwe foto's in\n{self.live_folder}" if self.live_folder else "")
+        wait = ""
+        if self.live_folder:
+            wait = f"Wachten op nieuwe foto's in\n{self.live_folder}"
+            if self.roll:
+                wait += f"\n\nFilmrol: {self.roll.name}\n(foto's gaan naar {self.roll.scans})"
+        self.neg_canvas.set_placeholder(wait)
         self.pos_canvas.set_placeholder("")
         self.side_scroll.setEnabled(False)
         self.export_btn.setEnabled(False)
         self.trash_btn.setEnabled(False)
         self._update_title()
         self._update_undo_buttons()
+
+    def set_roll(self, roll: Roll | None):
+        """Bewerken (niet live) van een filmrol: naam bovenin, export naar <rol>/export."""
+        self.roll = roll
+        self._update_live_label()
+        self.live_lbl.setVisible(bool(self.live_folder or roll))
+        self.live_bar_w.setVisible(bool(self.live_folder or roll))
+        self.live_on_btn.setVisible(bool(roll) and not self.live_folder)
+
+    def _set_live_text(self, text: str):
+        """Lange rolnaam inkorten met '…' (anders wordt de bovenbalk en dus het venster breder
+        dan het scherm); de volledige naam staat in de tooltip."""
+        self.live_lbl.setMaximumWidth(LIVE_LABEL_MAX + 20)
+        self.live_lbl.setText(self.live_lbl.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, LIVE_LABEL_MAX))
+
+    def _update_live_label(self):
+        if self.roll and not self.live_folder:
+            self._set_live_text(f"🎞 {self.roll.name}")
+            self.live_lbl.setToolTip(f"Filmrol {self.roll.root}\n"
+                                     f"Export gaat standaard naar {self.roll.export}.")
+        elif self.roll:
+            self._set_live_text(f"●  LIVE  ·  🎞 {self.roll.name}")
+            self.live_lbl.setToolTip(
+                f"Live mode met filmrol {self.roll.root}\n"
+                f"Nieuwe foto's in {self.live_folder} worden verplaatst naar {self.roll.scans}.\n"
+                f"Export gaat standaard naar {self.roll.export}.")
+        else:
+            self._set_live_text("●  LIVE")
+            self.live_lbl.setToolTip(
+                f"Live mode: nieuwe foto's in {self.live_folder} komen in de wachtrij.\n"
+                "Na exporteren gaat een foto uit de wachtrij.")
+
+    def _new_roll(self):
+        """Live mode: nieuwe filmrol. Wachtrij sluiten (bestanden blijven staan), map met
+        scans/export aanmaken, template kiezen; nieuwe foto's gaan voortaan naar scans."""
+        if not self.live_folder:
+            return
+        if getattr(self, "_export_thread", None) is not None:
+            self.status_lbl.setText("Wacht tot de export klaar is voordat je een nieuwe rol start.")
+            return
+        self.pick_btn.setChecked(False)
+        dlg = RollDialog(self.templates.names(), self._active_template(), len(self.photos), self)
+        if dlg.exec() != RollDialog.DialogCode.Accepted or dlg.roll is None:
+            return
+        tpl = dlg.template()
+        self.tpl_box.setCurrentIndex(max(0, self.tpl_box.findData(tpl)) if tpl else 0)
+        self._switch_roll(dlg.roll, "gestart" + (f", template '{tpl}'" if tpl else ""))
+
+    def _open_roll(self):
+        """Live mode: verder scannen in een bestaande filmrol (map kiezen)."""
+        if not self.live_folder:
+            return
+        if getattr(self, "_export_thread", None) is not None:
+            self.status_lbl.setText("Wacht tot de export klaar is voordat je een andere rol opent.")
+            return
+        self.pick_btn.setChecked(False)
+        n = len(self.photos)
+        if n and QMessageBox.question(
+                self, "Filmrol openen",
+                (f"De foto in de wachtrij wordt" if n == 1 else f"De {n} foto's in de wachtrij worden")
+                + " gesloten zonder te exporteren.\nDe bestanden en bewerkingen blijven bewaard.\n\n"
+                "Doorgaan?") != QMessageBox.StandardButton.Yes:
+            return
+        roll = choose_roll(self, "Filmrol openen (verder scannen)", create_ok=True)
+        if roll is not None:
+            self._switch_roll(roll, "geopend: nieuwe foto's gaan naar scans")
+
+    def _switch_roll(self, roll: Roll, what: str):
+        """Live mode: naar een (nieuwe of bestaande) filmrol. Wachtrij van de vorige rol
+        sluiten (bestanden en bewerkingen blijven staan); alle foto's die al in <rol>/scans
+        staan komen in de wachtrij (via MainWindow → live_load), nieuwe foto's gaan voortaan
+        ook naar scans."""
+        closed = len(self.photos)
+        if self.photos:  # vorige rol: niet geëxporteerde foto's sluiten, bestanden blijven
+            self.remove_photos([p.path for p in self.photos])
+        self._live_template = None   # "Instellingen overnemen" begint opnieuw
+        self._pending_new = False
+        self._trash_stack.clear()    # prullenbak hoort bij de vorige rol
+        self.roll = roll
+        self._update_live_label()
+        self._show_empty()
+        self.rollStarted.emit(roll)  # MainWindow: verplaatsen naar scans + foto's laden
+        msg = f"Filmrol '{roll.name}' {what}."
+        if self.photos:
+            msg += f" {len(self.photos)} foto('s) uit de rol in de wachtrij."
+        if closed:
+            msg += f" {closed} foto('s) van de vorige rol gesloten."
+        self.status_lbl.setText(msg)
+
+    def live_load(self, photos: list[Photo]):
+        """Live mode: foto's die al in de rol staan in de wachtrij zetten (met hun eigen
+        bewerkingen; het template geldt alleen voor nieuwe foto's)."""
+        self.photos = list(photos)
+        if self.photos:
+            self.show_index(0)
+        else:
+            self._show_empty()
+
+    def _trash_folder(self) -> str:
+        """Prullenbak: in de rolmap als er een filmrol is, anders in de live-map."""
+        return self.roll.root if self.roll else self.live_folder
 
     def _inherit_settings(self, photo: Photo):
         """Live mode: bewerkingen van de huidige (of laatst bewerkte) foto overnemen.
@@ -1033,7 +1375,10 @@ class EditorView(QWidget):
             dst.film_base, dst.base_source = src.film_base, "picked"
 
     def live_add(self, photo: Photo):
-        if self.inherit_chk.isChecked():
+        values = self._active_template_values()
+        if values is not None:  # template heeft voorrang op "Instellingen overnemen"
+            apply_template(photo.settings, values)
+        elif self.inherit_chk.isChecked():
             self._inherit_settings(photo)
         self.photos.append(photo)
         if len(self.photos) == 1:
@@ -1090,7 +1435,7 @@ class EditorView(QWidget):
             return
         path = self._current_path()
         try:
-            moved = move_to_trash(path, self.live_folder)
+            moved = move_to_trash(path, self._trash_folder())
         except OSError as e:  # bv. bestand nog in gebruik door de camera-software
             QMessageBox.warning(self, "Verwijderen", f"Kon {os.path.basename(path)} niet "
                                 f"verplaatsen naar de prullenbak:\n{e}")
@@ -1241,7 +1586,7 @@ class EditorView(QWidget):
     def _update_rot_img(self):
         """Werkbeeld in de huidige draaiing + wat 100% (1:1 met het origineel) is."""
         path = self._current_path()
-        self._rot_img = proc.rotated(self._cache[path], self.s.rotation)
+        self._rot_img = proc.oriented(self._cache[path], self.s.rotation, self.s.flip)
         fw, fh = self._full_sizes.get(path, (self._rot_img.shape[1], self._rot_img.shape[0]))
         if self.s.rotation % 2:
             fw, fh = fh, fw
@@ -1263,7 +1608,7 @@ class EditorView(QWidget):
                 self._full = None
                 self._full_loader.submit(path, load_full, path)
             return  # na het laden vragen de canvassen opnieuw
-        full_rot = np.rot90(self._full[1], self.s.rotation)  # view, geen kopie
+        full_rot = proc.oriented(self._full[1], self.s.rotation, self.s.flip, copy=False)  # view
         self._detail_runner.submit(
             f"{which}|{seq}|{path}", _render_detail, which, full_rot, region, replace(self.s),
             self._pp, self.show_wb_chk.isChecked(), self._rot_img)
@@ -1416,12 +1761,42 @@ class EditorView(QWidget):
             return
         self._push_undo()
         s = self.s
-        s.rotation = (s.rotation + delta) % 4
+        s.rotation = (s.rotation + (-delta if s.flip else delta)) % 4
         s.crop = proc.rotate_crop(s.crop, delta)
         self._update_rot_img()
         self._refresh_negative()
         self._recompute_positive()
         self._sync_strip()
+
+    def _mirror(self, horizontal: bool):
+        """Spiegelen zoals op het scherm: links/rechts of boven/onder."""
+        if self._rot_img is None:
+            return
+        self._push_undo()
+        _mirror_settings(self.s, horizontal)
+        self._update_rot_img()
+        self._refresh_negative()
+        self._recompute_positive()
+        self._sync_strip()
+
+    def _mirror_all(self):
+        """Alle foto's links/rechts spiegelen (bv. hele rol door de verkeerde kant
+        gefotografeerd). Eén Ctrl+Z draait het op alle foto's terug."""
+        if not self.photos:
+            return
+        self._group_seq += 1
+        for p in self.photos:
+            self._push_undo(photo=p, group=self._group_seq)
+            _mirror_settings(p.settings, True)
+        self._last_change = (None, None, 0.0)
+        if self._rot_img is not None:
+            self._update_rot_img()
+            self._refresh_negative()
+            self._recompute_positive()
+        self._sync_strip()
+        self._update_undo_buttons()
+        self.status_lbl.setText(f"{len(self.photos)} foto's gespiegeld. "
+                                "Ctrl+Z = op alle foto's terug.")
 
     def _rotate_all_180(self):
         for p in self.photos:
@@ -1444,7 +1819,8 @@ class EditorView(QWidget):
         if not self.photos or getattr(self, "_export_thread", None) is not None:
             return
         self.pick_btn.setChecked(False)
-        dlg = ExportDialog(self._current_path(), len(self.photos), self)
+        dlg = ExportDialog(self._current_path(), len(self.photos), self,
+                           default_dir=self.roll.export if self.roll else None)
         if dlg.exec() != ExportDialog.DialogCode.Accepted:
             return
         photos = self.photos if dlg.export_all() else [self.photos[self.index]]

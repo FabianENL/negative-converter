@@ -15,7 +15,7 @@ from ..export import export_photo
 
 
 class ExportDialog(QDialog):
-    def __init__(self, current_path: str, n_photos: int, parent=None):
+    def __init__(self, current_path: str, n_photos: int, parent=None, default_dir: str | None = None):
         super().__init__(parent)
         self.setWindowTitle("Exporteren")
         self.setMinimumWidth(520)
@@ -54,7 +54,8 @@ class ExportDialog(QDialog):
         self.sp_quality.setEnabled(self.cb_jpg.isChecked())
 
         # Map
-        default_dir = os.path.join(os.path.dirname(current_path), "positief")
+        if not default_dir:  # filmrol: <rol>/export, anders <bronmap>/positief
+            default_dir = os.path.join(os.path.dirname(current_path), "positief")
         self.ed_dir = QLineEdit(default_dir)
         browse = QPushButton("Bladeren…")
         browse.clicked.connect(self._browse)

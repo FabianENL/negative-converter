@@ -166,6 +166,31 @@ def test_cmyb_directions():
     assert np.allclose(P.wb_shift(t), 0.3), P.wb_shift(t)
 
 
+def test_mirror_and_rotate_geometry():
+    """Spiegelen = het schermbeeld spiegelen (ook na draaien); de uitsnede gaat mee;
+    draaien met spiegelen aan draait het schermbeeld gewoon de goede kant op."""
+    rng = np.random.default_rng(3)
+    img = rng.random((6, 9, 3)).astype(np.float32)  # asymmetrisch, niet vierkant
+    for rot in range(4):
+        view = P.oriented(img, rot, False)
+        # horizontaal spiegelen
+        assert np.array_equal(P.oriented(img, rot, True), view[:, ::-1])
+        # verticaal = spiegelen + 180°
+        assert np.array_equal(P.oriented(img, rot + 2, True), view[::-1])
+        # draaien met spiegelen aan: opgeslagen draaiing gaat andersom (zie editor _rotate)
+        flipped = P.oriented(img, rot, True)
+        for d in (1, -1):
+            assert np.array_equal(P.oriented(img, rot - d, True), np.rot90(flipped, d))
+    # uitsnede gaat mee: zelfde inhoud, gespiegeld
+    crop = (0.1, 0.2, 0.6, 0.9)
+    view = P.oriented(img, 1, False)
+    a = P.apply_crop(view, crop)
+    b = P.apply_crop(P.oriented(img, 1, True), P.mirror_crop(crop, True))
+    assert np.array_equal(b, a[:, ::-1])
+    c = P.apply_crop(P.oriented(img, 3, True), P.mirror_crop(crop, False))
+    assert np.array_equal(c, a[::-1])
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
